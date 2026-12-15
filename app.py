@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from flask import Flask, jsonify, request
 from google import genai
@@ -51,6 +52,7 @@ WA_CONTACTS_JSON = os.getenv("WA_CONTACTS_JSON", "")
 AUTO_SYNC_WA_CONTACTS = (os.getenv("AUTO_SYNC_WA_CONTACTS") or "1").strip().lower() not in ("0", "false", "no")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+_DB_INITIALIZED = False
 
 
 def is_wa_group_chat(target: str | None) -> bool:
@@ -83,7 +85,10 @@ def normalize_any_wa_chat_id(target: str) -> str:
     return f"{digits}@c.us" if digits else ""
 
 
-def init_db():
+def init_db(force: bool = False):
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED and not force:
+        return
     db_dir = os.path.dirname(DB_PATH)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
@@ -136,6 +141,7 @@ def init_db():
             """
         )
         conn.commit()
+    _DB_INITIALIZED = True
 
 
 def record_sent_message(channel: str, chat_id: str, message_id: str | None, text_preview: str = ""):
@@ -206,20 +212,20 @@ def list_contacts() -> list[tuple[str, str]]:
         return conn.execute("SELECT name, phone_or_chat_id FROM contacts ORDER BY name ASC").fetchall()
 
 
-def _wa_get_with_retry(method: str, timeout: int = 20):
+def _wa_get_with_retry(method: str, timeout: int = 12):
     last_exc = None
     for base_url in GREENAPI_BASE_URLS:
         url = f"{base_url}/waInstance{GREENAPI_INSTANCE_ID}/{method}/{GREENAPI_TOKEN}"
         for attempt in range(2):
             try:
-                r = requests.get(url, timeout=(8, timeout))
+                r = requests.get(url, timeout=(5, timeout))
                 print(f"WA GET {method} [{base_url}] try {attempt+1}: {r.status_code}", flush=True)
                 if r.status_code == 200:
                     return r.json()
             except Exception as exc:
                 last_exc = exc
                 print(f"WA GET {method} [{base_url}] try {attempt+1} error: {exc}", flush=True)
-                time.sleep(1)
+                time.sleep(0.5)
     if last_exc:
         raise last_exc
     return None
@@ -245,9 +251,9 @@ def sync_contacts_from_sources() -> int:
 
     if AUTO_SYNC_WA_CONTACTS and GREENAPI_INSTANCE_ID and GREENAPI_TOKEN:
         try:
-            items = _wa_get_with_retry("getContacts", timeout=25)
+            items = _wa_get_with_retry("getContacts", timeout=12)
             if isinstance(items, list):
-                for item in items:
+                for item in items[:500]:
                     if not isinstance(item, dict):
                         continue
                     chat_id = (item.get("id") or "").strip()
@@ -272,6 +278,14 @@ def sync_contacts_from_sources() -> int:
     return loaded
 
 
+def start_background_contact_sync():
+    try:
+        t = threading.Thread(target=sync_contacts_from_sources, daemon=True)
+        t.start()
+    except Exception as exc:
+        print(f"BACKGROUND SYNC START ERROR: {exc}", flush=True)
+
+
 def find_contact_chat_id(name_query: str, allow_group: bool = False) -> str | None:
     q = re.sub(r"\s+", " ", name_query.strip()).lower()
     if not q:
@@ -281,10 +295,6 @@ def find_contact_chat_id(name_query: str, allow_group: bool = False) -> str | No
         return norm or None
 
     contacts = list_contacts()
-    if not contacts:
-        sync_contacts_from_sources()
-        contacts = list_contacts()
-
     for name, chat_id in contacts:
         if not allow_group and is_wa_group_chat(chat_id):
             continue
@@ -398,7 +408,7 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
     rules = get_rules()
     rules_block = "\n".join(f"- {r}" for r in rules) if rules else "- Специальных правил пока нет."
 
-    contacts = list_contacts()[:100]
+    contacts = list_contacts()[:50]
     contacts_block = (
         "\n".join(f"- {name}: {cid}" for name, cid in contacts)
         if contacts
@@ -998,9 +1008,10 @@ def telegram_webhook():
 @app.post("/whatsapp/webhook")
 def whatsapp_webhook():
     payload = request.get_json(silent=True) or {}
-    print(f"WA PAYLOAD: {payload}", flush=True)
+    type_webhook = payload.get("typeWebhook")
+    print(f"WA TYPE: {type_webhook}", flush=True)
 
-    if payload.get("typeWebhook") != "incomingMessageReceived":
+    if type_webhook != "incomingMessageReceived":
         return jsonify({"ok": True}), 200
 
     sender_data = payload.get("senderData") or {}
@@ -1016,7 +1027,7 @@ def whatsapp_webhook():
         print(f"WA SKIP GROUP CHAT chat_id='{chat_id}'", flush=True)
         return jsonify({"ok": True}), 200
 
-    type_message = message_data.get("typeMessage")
+    type_message = message_data.get("typeMessage") or ""
     chat_str = str(chat_id)
 
     text = ""
@@ -1039,10 +1050,21 @@ def whatsapp_webhook():
         if not audio_url:
             text = "[Пользователь отправил голосовое сообщение]"
     elif type_message == "imageMessage":
-        caption = ((message_data.get("imageMessageData") or {}).get("caption") or "").strip()
+        img_data = message_data.get("imageMessageData") or message_data.get("fileMessageData") or {}
+        caption = (img_data.get("caption") or "").strip()
         text = f"[Пользователь отправил изображение{': ' + caption if caption else ''}]"
+    else:
+        # Запасной разбор, если Green-API прислал текст в другом поле
+        for k in ("textMessageData", "extendedTextMessageData"):
+            sub = message_data.get(k)
+            if isinstance(sub, dict):
+                cand = (sub.get("textMessage") or sub.get("text") or "").strip()
+                if cand:
+                    text = cand
+                    break
 
     if not chat_str or (not text and not audio_url):
+        print(f"WA EMPTY OR NO CHAT chat_str='{chat_str}' type='{type_message}'", flush=True)
         return jsonify({"ok": True}), 200
 
     try:
@@ -1055,7 +1077,7 @@ def whatsapp_webhook():
                 return jsonify({"ok": True}), 200
             text = transcript
 
-        print(f"WA PARSED chat_id='{chat_str}' text='{text}'", flush=True)
+        print(f"WA PARSED chat_id='{chat_str}' type='{type_message}' text='{text}'", flush=True)
 
         img_prompt = detect_image_request(chat_str, text)
         if img_prompt:
@@ -1104,17 +1126,13 @@ def whatsapp_webhook():
         print(f"WA GEMINI REPLY: {reply!r}", flush=True)
         wa_send_message(chat_str, reply, allow_group=False, track=True)
     except Exception as exc:
-        print(f"WA HANDLER ERROR: {exc}", flush=True)
-        try:
-            wa_send_message(chat_str, f"Не удалось выполнить запрос: {exc}", allow_group=False, track=False)
-        except Exception:
-            pass
+        print(f"WA HANDLER ERROR: {type(exc).__name__}: {exc}", flush=True)
 
     return jsonify({"ok": True}), 200
 
 
 init_db()
-sync_contacts_from_sources()
+start_background_contact_sync()
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
