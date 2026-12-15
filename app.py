@@ -36,7 +36,6 @@ GREENAPI_TOKEN = (
     or ""
 ).strip()
 
-# Если задан GREENAPI_BASE_URL — используем его; иначе пробуем хост инстанса и api.green-api.com
 _custom_base = (os.getenv("GREENAPI_BASE_URL") or "").strip().rstrip("/")
 _prefix = GREENAPI_INSTANCE_ID[:4] if len(GREENAPI_INSTANCE_ID) >= 4 else ""
 GREENAPI_BASE_URLS = (
@@ -191,28 +190,44 @@ def generate_image_bytes(prompt: str) -> bytes:
             response_modalities=["IMAGE", "TEXT"],
         ),
     )
-    for part in resp.candidates[0].content.parts:
-        if getattr(part, "inline_data", None) and part.inline_data.data:
-            return part.inline_data.data
-    raise RuntimeError("Модель не вернула изображение")
+    candidates = getattr(resp, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            inline = getattr(part, "inline_data", None)
+            if inline and getattr(inline, "data", None):
+                data = inline.data
+                if isinstance(data, bytes):
+                    return data
+                if isinstance(data, str):
+                    import base64
+                    return base64.b64decode(data)
+    raise RuntimeError("Модель не вернула данные изображения")
 
 
 def tg_send_message(chat_id: int | str, text: str):
     if not TELEGRAM_BOT_TOKEN:
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    r = requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=25)
-    print(f"TG SEND STATUS: {r.status_code} BODY: {r.text}", flush=True)
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        r = requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=(8, 25))
+        print(f"TG SEND STATUS: {r.status_code} BODY: {r.text}", flush=True)
+    except Exception as exc:
+        print(f"TG SEND ERROR: {exc}", flush=True)
 
 
 def tg_send_photo(chat_id: int | str, image_bytes: bytes, caption: str = ""):
     if not TELEGRAM_BOT_TOKEN:
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-    files = {"photo": ("nikol_image.png", io.BytesIO(image_bytes), "image/png")}
-    data = {"chat_id": str(chat_id), "caption": caption[:1024]}
-    r = requests.post(url, data=data, files=files, timeout=40)
-    print(f"TG PHOTO STATUS: {r.status_code} BODY: {r.text}", flush=True)
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+        files = {"photo": ("nikol_image.png", io.BytesIO(image_bytes), "image/png")}
+        data = {"chat_id": str(chat_id), "caption": caption[:1024]}
+        r = requests.post(url, data=data, files=files, timeout=(10, 45))
+        print(f"TG PHOTO STATUS: {r.status_code} BODY: {r.text}", flush=True)
+    except Exception as exc:
+        print(f"TG PHOTO ERROR: {exc}", flush=True)
 
 
 def wa_normalize_chat_id(target: str) -> str:
@@ -253,24 +268,6 @@ def wa_send_message(chat_id: str, message: str) -> dict:
     )
 
 
-def wa_send_file_bytes(
-    chat_id: str,
-    file_bytes: bytes,
-    file_name: str = "nikol_image.png",
-    caption: str = "",
-) -> dict:
-    return _wa_post_with_retry(
-        "sendFileByUpload",
-        data_payload={
-            "chatId": wa_normalize_chat_id(chat_id),
-            "fileName": file_name,
-            "caption": caption,
-        },
-        files_payload={"file": (file_name, io.BytesIO(file_bytes), "image/png")},
-        timeout=35,
-    )
-
-
 def handle_owner_command(chat_id: int | str, text: str) -> bool:
     stripped = text.strip()
 
@@ -300,12 +297,13 @@ def handle_owner_command(chat_id: int | str, text: str) -> bool:
         return True
 
     img_match = re.match(
-        r"^(?:/image|нарисуй|сгенерируй картинку|создай картинку)\s+(.+)$",
+        r"^(?:/image|нарисуй|сгенерируй картинку|создай картинку|сделай картинку)\s+(.+)$",
         stripped,
         flags=re.IGNORECASE | re.DOTALL,
     )
     if img_match:
         img_prompt = img_match.group(1).strip()
+        tg_send_message(chat_id, f"Секунду, Семён Викторович, рисую: {img_prompt}")
         try:
             img_bytes = generate_image_bytes(img_prompt)
             tg_send_photo(chat_id, img_bytes, caption=f"Готово: {img_prompt}")
@@ -426,6 +424,12 @@ def whatsapp_webhook():
         print(f"WA HANDLER ERROR: {exc}", flush=True)
 
     return jsonify({"ok": True}), 200
+
+
+if __name__ == "__main__":
+    init_db()
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
