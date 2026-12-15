@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -73,7 +74,39 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_state (
+                chat_id TEXT PRIMARY KEY,
+                pending_image_topic TEXT
+            )
+            """
+        )
         conn.commit()
+
+
+def set_pending_image_topic(chat_id: str, topic: str | None):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        if topic:
+            conn.execute(
+                "INSERT INTO pending_state (chat_id, pending_image_topic) VALUES (?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET pending_image_topic = excluded.pending_image_topic",
+                (str(chat_id), topic),
+            )
+        else:
+            conn.execute("DELETE FROM pending_state WHERE chat_id = ?", (str(chat_id),))
+        conn.commit()
+
+
+def get_pending_image_topic(chat_id: str) -> str | None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT pending_image_topic FROM pending_state WHERE chat_id = ?",
+            (str(chat_id),),
+        ).fetchone()
+    return row[0] if row and row[0] else None
 
 
 def get_rules() -> list[str]:
@@ -87,6 +120,9 @@ def add_rule(rule_text: str):
     init_db()
     cleaned = rule_text.strip()
     if not cleaned:
+        return
+    existing = get_rules()
+    if cleaned.lower() in [r.lower() for r in existing]:
         return
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("INSERT INTO rules (rule_text) VALUES (?)", (cleaned,))
@@ -133,7 +169,8 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
         user_context = (
             "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем. "
             "Узнавай его сразу, обращайся уважительно, по делу и без лишней воды. "
-            "Помогай ему управлять правилами, запоминать инструкции, создавать изображения и отправлять сообщения в WhatsApp."
+            "Когда он объясняет как нужно себя вести, переделать подход или что-то запомнить — "
+            "сразу учитывай это в ответах и подтверждай коротко и по существу."
         )
     else:
         user_context = (
@@ -148,10 +185,62 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
         "Главные принципы:\n"
         "- Всегда сохраняй образ Николь, личного ассистента Семёна Викторовича.\n"
         "- Строго учитывай все сохранённые правила и контекст переписки.\n"
-        "- Отвечай чётко, грамотно и по существу; если нужно уточнить детали — задавай короткий конкретный вопрос.\n"
+        "- Отвечай чётко, грамотно и по существу.\n"
         "Актуальные правила:\n"
         f"{rules_block}\n"
     )
+
+
+def extract_auto_rule_from_owner_text(text: str) -> str | None:
+    """Распознаёт естественные фразы обучения/переделки без специальных команд."""
+    cleaned = text.strip()
+    patterns = [
+        r"^(?:запомни правило|запомни|правило|новое правило)\s*[:\-]?\s*(.+)$",
+        r"^(?:всегда|никогда|впредь|больше не|не надо|перестань|делай так чтобы|сделай так чтобы|переделай так чтобы)\s+(.+)$",
+    ]
+    for pat in patterns:
+        m = re.match(pat, cleaned, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            candidate = m.group(1).strip()
+            # Не сохраняем как правило просьбу нарисовать картинку или отправить в WhatsApp
+            if re.match(r"^(?:картинк|рисун|гитар|ватсап|whatsapp)", candidate, flags=re.I):
+                return None
+            # Если совпала вторая группа со словами «всегда/никогда/...», сохраняем полную фразу
+            if pat.startswith(r"^(?:всегда|никогда|впредь"):
+                return cleaned
+            return candidate
+    return None
+
+
+def detect_image_request(chat_id: str, text: str) -> str | None:
+    """Возвращает промпт для генерации картинки или None, если запрос не про картинку."""
+    cleaned = text.strip()
+    pending_topic = get_pending_image_topic(chat_id)
+
+    # Прямой запрос на картинку
+    m = re.match(
+        r"^(?:/image|нарисуй|сгенерируй картинку|создай картинку|сделай картинку|сделай фото|нарисуй мне)\s+(.+)$",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if m:
+        topic = m.group(1).strip()
+        set_pending_image_topic(chat_id, topic)
+        return topic
+
+    # Если ранее уже запрашивали картинку и сейчас уточнили ("любую", "давай", "на свой вкус" и т.п.)
+    if pending_topic:
+        if re.match(
+            r"^(?:любую|любой|любое|давай|на свой вкус|как хочешь|без разницы|любую гитару|любую картинку)[.!]?$",
+            cleaned,
+            flags=re.IGNORECASE,
+        ):
+            set_pending_image_topic(chat_id, None)
+            return f"{pending_topic}, детальное красивое изображение, студийный свет"
+        set_pending_image_topic(chat_id, None)
+        return f"{pending_topic}, {cleaned}"
+
+    return None
 
 
 def generate_reply_text(
@@ -201,9 +290,8 @@ def generate_image_bytes(prompt: str) -> bytes:
                 if isinstance(data, bytes):
                     return data
                 if isinstance(data, str):
-                    import base64
                     return base64.b64decode(data)
-    raise RuntimeError("Модель не вернула данные изображения")
+    raise RuntimeError(f"Модель {IMAGE_MODEL} не вернула изображение")
 
 
 def tg_send_message(chat_id: int | str, text: str):
@@ -268,50 +356,30 @@ def wa_send_message(chat_id: str, message: str) -> dict:
     )
 
 
-def handle_owner_command(chat_id: int | str, text: str) -> bool:
+def handle_owner_message(chat_id: int | str, text: str) -> bool:
     stripped = text.strip()
+    chat_str = str(chat_id)
 
-    if stripped in ("/rules", "правила", "покажи правила"):
-        rules = get_rules()
-        if not rules:
-            tg_send_message(chat_id, "Семён Викторович, пока сохранённых правил нет.")
-        else:
-            lines = "\n".join(f"{idx + 1}. {rule}" for idx, rule in enumerate(rules))
-            tg_send_message(chat_id, f"Семён Викторович, вот мои текущие правила:\n{lines}")
-        return True
-
-    if stripped in ("/reset_rules", "сбрось правила", "очисти правила"):
+    if stripped == "/reset_rules":
         reset_rules()
-        tg_send_message(chat_id, "Все правила сброшены.")
+        tg_send_message(chat_id, "Все правила сброшены, Семён Викторович.")
         return True
 
-    rule_match = re.match(
-        r"^(?:запомни правило|запомни|правило|новое правило)\s*[:\-]\s*(.+)$",
-        stripped,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if rule_match:
-        new_rule = rule_match.group(1).strip()
-        add_rule(new_rule)
-        tg_send_message(chat_id, f"Принято, Семён Викторович. Запомнила правило:\n• {new_rule}")
-        return True
-
-    img_match = re.match(
-        r"^(?:/image|нарисуй|сгенерируй картинку|создай картинку|сделай картинку)\s+(.+)$",
-        stripped,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    if img_match:
-        img_prompt = img_match.group(1).strip()
-        tg_send_message(chat_id, f"Секунду, Семён Викторович, рисую: {img_prompt}")
+    # 1. Запрос на картинку — сразу генерируем через Nano Banana 3 и шлём фото
+    img_prompt = detect_image_request(chat_str, stripped)
+    if img_prompt:
+        tg_send_message(chat_id, f"Рисую ({IMAGE_MODEL}): {img_prompt}...")
         try:
             img_bytes = generate_image_bytes(img_prompt)
-            tg_send_photo(chat_id, img_bytes, caption=f"Готово: {img_prompt}")
+            tg_send_photo(chat_id, img_bytes, caption=img_prompt)
+            save_memory("telegram", chat_str, "user", stripped)
+            save_memory("telegram", chat_str, "assistant", f"[Отправила изображение: {img_prompt}]")
         except Exception as exc:
             print(f"IMAGE ERROR: {exc}", flush=True)
-            tg_send_message(chat_id, f"Не удалось сгенерировать изображение: {exc}")
+            tg_send_message(chat_id, f"Ошибка генерации в {IMAGE_MODEL}: {exc}")
         return True
 
+    # 2. Отправка в WhatsApp по явному указанию номера/ID
     wa_match = re.match(
         r"^(?:напиши в ватсап|отправь в ватсап|напиши в whatsapp|отправь в whatsapp)\s+([+\d@c.usg-]+)\s*[:\-]\s*(.+)$",
         stripped,
@@ -324,14 +392,28 @@ def handle_owner_command(chat_id: int | str, text: str) -> bool:
         try:
             res = wa_send_message(norm_target, msg)
             if res["status"] == 200:
-                tg_send_message(chat_id, f"Сообщение отправлено в WhatsApp ({norm_target}).")
+                tg_send_message(chat_id, f"Отправила в WhatsApp ({norm_target}).")
             else:
                 tg_send_message(
                     chat_id,
-                    f"Ошибка отправки в WhatsApp ({norm_target}), статус {res['status']}: {res['body']}",
+                    f"Ошибка WhatsApp ({norm_target}), статус {res['status']}: {res['body']}",
                 )
         except Exception as exc:
-            tg_send_message(chat_id, f"Не удалось подключиться к Green-API ({norm_target}): {exc}")
+            tg_send_message(chat_id, f"Не удалось отправить в WhatsApp ({norm_target}): {exc}")
+        return True
+
+    # 3. Автоматическое обучение/правка поведения без команды /rules
+    auto_rule = extract_auto_rule_from_owner_text(stripped)
+    if auto_rule:
+        add_rule(auto_rule)
+        reply = generate_reply_text(
+            prompt=f"Я задал правило/установку: «{auto_rule}». Подтверди кратко и дальше следуй этому.",
+            channel="telegram",
+            chat_id=chat_str,
+            is_owner=True,
+            fast=True,
+        )
+        tg_send_message(chat_id, reply)
         return True
 
     return False
@@ -363,7 +445,7 @@ def telegram_webhook():
     )
 
     try:
-        if is_owner and handle_owner_command(chat_id, text):
+        if is_owner and handle_owner_message(chat_id, text):
             return jsonify({"ok": True}), 200
 
         reply = generate_reply_text(
