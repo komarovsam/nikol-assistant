@@ -15,20 +15,25 @@ import requests
 app = Flask(__name__)
 
 # --- Модели и настройки ---
-STRONG_MODEL = (
+STRONG_MODEL = re.sub(
+    r"\s+",
+    "",
     os.getenv("GEMINI_STRONG_MODEL")
     or os.getenv("GEMINI_MODEL")
-    or "gemini-4-carbon"
-).strip()
-LIGHT_MODEL = (
+    or "gemini-4-carbon",
+)
+LIGHT_MODEL = re.sub(
+    r"\s+",
+    "",
     os.getenv("GEMINI_LIGHT_MODEL")
     or os.getenv("GEMINI_FAST_MODEL")
-    or "gemini-4-hydrogen"
-).strip()
-IMAGE_MODEL = (
-    os.getenv("GEMINI_IMAGE_MODEL")
-    or "gemini-nano-banana-3"
-).strip()
+    or "gemini-4-hydrogen",
+)
+IMAGE_MODEL = re.sub(
+    r"\s+",
+    "",
+    os.getenv("GEMINI_IMAGE_MODEL") or "gemini-nano-banana-3",
+)
 
 STRONG_FALLBACK_CANDIDATES = [
     STRONG_MODEL,
@@ -49,8 +54,10 @@ IMAGE_FALLBACK_CANDIDATES = [
     "imagen-3.0-generate-002",
 ]
 
-GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
-TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+GEMINI_API_KEY = re.sub(r"\s+", "", os.getenv("GEMINI_API_KEY") or "")
+TELEGRAM_BOT_TOKEN = re.sub(
+    r"\s+", "", os.getenv("TELEGRAM_BOT_TOKEN") or ""
+)
 ALLOWED_USER_ID_RAW = (
     os.getenv("TELEGRAM_ALLOWED_USER_ID")
     or os.getenv("OWNER_TELEGRAM_ID")
@@ -58,22 +65,26 @@ ALLOWED_USER_ID_RAW = (
 ).strip()
 OWNER_TELEGRAM_ID = int(re.sub(r"\D", "", ALLOWED_USER_ID_RAW) or "0")
 
-GREENAPI_INSTANCE_ID = (
+GREENAPI_INSTANCE_ID = re.sub(
+    r"\s+",
+    "",
     os.getenv("GREEN_API_ID_INSTANCE")
     or os.getenv("GREENAPI_INSTANCE_ID")
-    or "720122849279"
-).strip()
-GREENAPI_TOKEN = (
+    or "720122849279",
+)
+GREENAPI_TOKEN = re.sub(
+    r"\s+",
+    "",
     os.getenv("GREEN_API_TOKEN_INSTANCE")
     or os.getenv("GREENAPI_TOKEN")
-    or ""
-).strip()
+    or "",
+)
 
-_custom_base = (
-    os.getenv("GREENAPI_BASE_URL")
-    or os.getenv("GREEN_API_API_URL")
-    or ""
-).strip().rstrip("/")
+_custom_base = re.sub(
+    r"\s+",
+    "",
+    os.getenv("GREENAPI_BASE_URL") or os.getenv("GREEN_API_API_URL") or "",
+).rstrip("/")
 _prefix = GREENAPI_INSTANCE_ID[:4] if len(GREENAPI_INSTANCE_ID) >= 4 else ""
 GREENAPI_BASE_URLS = (
     [_custom_base]
@@ -88,7 +99,7 @@ GREENAPI_BASE_URLS = (
     ]
 )
 
-DB_PATH = os.getenv("DB_PATH") or "nikol.db"
+DB_PATH = (os.getenv("DB_PATH") or "nikol.db").strip()
 WA_CONTACTS_JSON = os.getenv("WA_CONTACTS_JSON", "")
 AUTO_SYNC_WA_CONTACTS = (
     os.getenv("AUTO_SYNC_WA_CONTACTS") or "1"
@@ -1445,7 +1456,7 @@ def _wa_post_with_retry(
 ):
     if not GREENAPI_INSTANCE_ID or not GREENAPI_TOKEN:
         raise RuntimeError(
-            "Не заданы GREEN_API_ID_INSTANCE / GREEN_API_TOKEN_INSTANCE"
+            "Не заданы GREEN_API_ID_INSTANCE / GREENAPI_TOKEN_INSTANCE"
         )
     last_exc = None
     for base_url in GREENAPI_BASE_URLS:
