@@ -13,14 +13,15 @@ import requests
 
 app = Flask(__name__)
 
-# --- Модели Gemini (главный движок — Gemini 4 Carbon) ---
-TEXT_MODEL_MAIN = (
-    os.getenv("GEMINI_MODEL")
-    or os.getenv("GEMINI_TEXT_MODEL")
+# --- Модели Gemini: сильная для сложных задач и лёгкая для простых ---
+STRONG_MODEL = (
+    os.getenv("GEMINI_STRONG_MODEL")
+    or os.getenv("GEMINI_MODEL")
     or "gemini-4-carbon"
 ).strip()
-TEXT_MODEL_FAST = (
-    os.getenv("GEMINI_FAST_MODEL")
+LIGHT_MODEL = (
+    os.getenv("GEMINI_LIGHT_MODEL")
+    or os.getenv("GEMINI_FAST_MODEL")
     or "gemini-4-hydrogen"
 ).strip()
 IMAGE_MODEL = (
@@ -28,17 +29,17 @@ IMAGE_MODEL = (
     or "gemini-nano-banana-3"
 ).strip()
 
-TEXT_FALLBACK_CANDIDATES = [
-    TEXT_MODEL_MAIN,
-    "gemini-3.1-pro-preview",
+STRONG_FALLBACK_CANDIDATES = [
+    STRONG_MODEL,
+    LIGHT_MODEL,
     "gemini-3-flash-preview",
     "gemini-2.5-flash",
 ]
-FAST_FALLBACK_CANDIDATES = [
-    TEXT_MODEL_FAST,
+LIGHT_FALLBACK_CANDIDATES = [
+    LIGHT_MODEL,
     "gemini-3-flash-preview",
     "gemini-2.5-flash",
-    TEXT_MODEL_MAIN,
+    STRONG_MODEL,
 ]
 IMAGE_FALLBACK_CANDIDATES = [
     IMAGE_MODEL,
@@ -91,14 +92,16 @@ AUTO_SYNC_WA_CONTACTS = (
     os.getenv("AUTO_SYNC_WA_CONTACTS") or "1"
 ).strip().lower() not in ("0", "false", "no")
 AUTO_SELF_IMPROVE = (
-    os.getenv("AUTO_SELF_IMPROVE") or "1"
+    os.getenv("AUTO_SELF_IMPROVE") or "0"
 ).strip().lower() not in ("0", "false", "no")
 FORWARD_ALL_WA_CHATS = (
     os.getenv("FORWARD_ALL_WA_CHATS") or "1"
 ).strip().lower() not in ("0", "false", "no")
 
-TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "2.5")
-WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "2.0")
+DAILY_CONTEXT_LIMIT = int(os.getenv("DAILY_CONTEXT_LIMIT") or "20")
+WEEKLY_SYNC_HOURS = float(os.getenv("WEEKLY_SYNC_HOURS") or "168")
+TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "1.2")
+WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "1.2")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _DB_INITIALIZED = False
@@ -110,6 +113,42 @@ ROLE_ALIASES = {
     "папа": ["батя", "отец", "папа"],
     "мама": ["мать", "мамуля", "мама"],
 }
+
+STRONG_INTENT_KEYWORDS = (
+    "подробн",
+    "разбери",
+    "проанализируй",
+    "анализ",
+    "сравни",
+    "почему так",
+    "в чем причина",
+    "в чём причина",
+    "пошагов",
+    "инструкц",
+    "план",
+    "стратег",
+    "архитектур",
+    "код",
+    "скрипт",
+    "ошибк",
+    "сложн",
+    "глубок",
+    "в деталях",
+    "объясни подробно",
+    "напиши текст",
+    "составь",
+)
+
+
+def should_use_strong_model(prompt: str) -> bool:
+    cleaned = (prompt or "").strip().lower()
+    if not cleaned:
+        return False
+    if len(cleaned) >= 160 or cleaned.count("\n") >= 3:
+        return True
+    if any(kw in cleaned for kw in STRONG_INTENT_KEYWORDS):
+        return True
+    return False
 
 
 def is_wa_group_chat(target: str | None) -> bool:
@@ -271,8 +310,49 @@ def init_db(force: bool = False):
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         conn.commit()
     _DB_INITIALIZED = True
+
+
+def get_meta_value(key: str) -> str | None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT value FROM meta_state WHERE key = ?", (key,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def set_meta_value(key: str, value: str):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO meta_state (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, str(value)),
+        )
+        conn.commit()
+
+
+def is_weekly_sync_due() -> bool:
+    last_raw = get_meta_value("last_weekly_sync_ts")
+    if not last_raw:
+        return True
+    try:
+        elapsed = time.time() - float(last_raw)
+        return elapsed >= max(1.0, WEEKLY_SYNC_HOURS) * 3600.0
+    except Exception:
+        return True
 
 
 def set_pending_image_topic(chat_id: str, topic: str | None):
@@ -416,89 +496,22 @@ def save_memory(channel: str, chat_id: str, role: str, content: str):
         conn.commit()
 
 
-def get_archive_context(
-    channel: str,
-    chat_id: str,
-    query_text: str = "",
-    recent_limit: int = 80,
-    archive_matches: int = 60,
+def get_recent_messages(
+    channel: str, chat_id: str, limit: int = DAILY_CONTEXT_LIMIT
 ) -> list[dict]:
     init_db()
+    safe_limit = max(1, min(int(limit or DAILY_CONTEXT_LIMIT), 50))
     with sqlite3.connect(DB_PATH) as conn:
-        recent_rows = conn.execute(
+        rows = conn.execute(
             """
-            SELECT id, role, content FROM memory
+            SELECT role, content FROM memory
             WHERE channel = ? AND chat_id = ?
             ORDER BY id DESC LIMIT ?
             """,
-            (channel, str(chat_id), recent_limit),
+            (channel, str(chat_id), safe_limit),
         ).fetchall()
-
-        matched_rows = []
-        keywords = [
-            w.lower()
-            for w in re.findall(r"[а-яёa-z0-9]{3,}", query_text or "", flags=re.I)
-        ]
-        if keywords:
-            unique_kw = list(dict.fromkeys(keywords))[:12]
-            clauses = " OR ".join("LOWER(content) LIKE ?" for _ in unique_kw)
-            params = (
-                [channel, str(chat_id)]
-                + [f"%{kw}%" for kw in unique_kw]
-                + [archive_matches]
-            )
-            matched_rows = conn.execute(
-                f"""
-                SELECT id, role, content FROM memory
-                WHERE channel = ? AND chat_id = ? AND ({clauses})
-                ORDER BY id DESC LIMIT ?
-                """,
-                params,
-            ).fetchall()
-
-    combined_by_id = {}
-    for row_id, role, content in reversed(matched_rows):
-        combined_by_id[row_id] = {"role": role, "content": content}
-    for row_id, role, content in reversed(recent_rows):
-        combined_by_id[row_id] = {"role": role, "content": content}
-
-    return [combined_by_id[k] for k in sorted(combined_by_id.keys())]
-
-
-def get_cross_channel_archive_digest(
-    query_text: str = "", limit: int = 40
-) -> str:
-    init_db()
-    keywords = [
-        w.lower()
-        for w in re.findall(r"[а-яёa-z0-9]{3,}", query_text or "", flags=re.I)
-    ]
-    with sqlite3.connect(DB_PATH) as conn:
-        if keywords:
-            unique_kw = list(dict.fromkeys(keywords))[:10]
-            clauses = " OR ".join("LOWER(content) LIKE ?" for _ in unique_kw)
-            rows = conn.execute(
-                f"""
-                SELECT channel, chat_id, role, content FROM memory
-                WHERE ({clauses})
-                ORDER BY id DESC LIMIT ?
-                """,
-                [f"%{kw}%" for kw in unique_kw] + [limit],
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT channel, chat_id, role, content FROM memory
-                ORDER BY id DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
     rows.reverse()
-    lines = []
-    for ch, cid, role, content in rows:
-        who = format_contact_label(cid) if ch == "whatsapp" else "TG"
-        lines.append(f"[{ch}/{who}] {role}: {content}")
-    return "\n".join(lines)
+    return [{"role": r, "content": c} for r, c in rows]
 
 
 def get_total_archive_count(
@@ -591,7 +604,7 @@ def _wa_get_with_retry(method: str, timeout: int = 12):
     return None
 
 
-def sync_wa_chat_history_to_archive(chat_id: str, count: int = 200) -> int:
+def sync_wa_chat_history_to_archive(chat_id: str, count: int = 100) -> int:
     if not GREENAPI_INSTANCE_ID or not GREENAPI_TOKEN:
         return 0
     norm_chat = normalize_any_wa_chat_id(chat_id)
@@ -607,9 +620,7 @@ def sync_wa_chat_history_to_archive(chat_id: str, count: int = 200) -> int:
             if r.status_code == 200 and isinstance(r.json(), list):
                 existing_texts = {
                     m["content"]
-                    for m in get_archive_context(
-                        "whatsapp", norm_chat, recent_limit=1000, archive_matches=1
-                    )
+                    for m in get_recent_messages("whatsapp", norm_chat, limit=50)
                 }
                 for msg in reversed(r.json()):
                     if not isinstance(msg, dict):
@@ -686,14 +697,21 @@ def sync_contacts_from_sources() -> int:
     return loaded
 
 
-def sync_all_wa_chats_and_contacts() -> dict:
+def sync_all_wa_chats_and_contacts(force: bool = False) -> dict:
+    if not force and not is_weekly_sync_due():
+        return {
+            "contacts": len(list_contacts()),
+            "chats": 0,
+            "messages_imported": 0,
+            "skipped": True,
+        }
     contacts_count = sync_contacts_from_sources()
     chats_synced = 0
     messages_imported = 0
     if GREENAPI_INSTANCE_ID and GREENAPI_TOKEN:
         chats = _wa_get_with_retry("getChats", timeout=15)
         if isinstance(chats, list):
-            for ch in chats[:200]:
+            for ch in chats[:100]:
                 if not isinstance(ch, dict):
                     continue
                 cid = (ch.get("id") or "").strip()
@@ -705,21 +723,31 @@ def sync_all_wa_chats_and_contacts() -> dict:
                         upsert_contact(chat_title, cid)
                     except Exception:
                         pass
-                imported = sync_wa_chat_history_to_archive(cid, count=200)
+                imported = sync_wa_chat_history_to_archive(cid, count=100)
                 chats_synced += 1
                 messages_imported += imported
+    set_meta_value("last_weekly_sync_ts", str(time.time()))
     return {
         "contacts": contacts_count,
         "chats": chats_synced,
         "messages_imported": messages_imported,
+        "skipped": False,
     }
+
+
+def _weekly_sync_worker():
+    while True:
+        try:
+            sync_all_wa_chats_and_contacts(force=False)
+        except Exception as exc:
+            print(f"WEEKLY SYNC LOOP ERROR: {exc}", flush=True)
+        sleep_hours = max(1.0, WEEKLY_SYNC_HOURS)
+        time.sleep(min(sleep_hours * 3600.0, 24.0 * 3600.0))
 
 
 def start_background_sync():
     try:
-        threading.Thread(
-            target=sync_all_wa_chats_and_contacts, daemon=True
-        ).start()
+        threading.Thread(target=_weekly_sync_worker, daemon=True).start()
     except Exception as exc:
         print(f"BACKGROUND SYNC START ERROR: {exc}", flush=True)
 
@@ -808,57 +836,40 @@ def find_contact_chat_id(
 
 
 BASE_NICOLE_PROMPT = (
-    "Ты — Николь, личный ассистент Семёна Викторовича, работающая на главном движке Gemini 4 Carbon.\n"
+    "Ты — Николь, личный ассистент Семёна Викторовича.\n"
     "Главные принципы:\n"
     "- Всегда сохраняй образ Николь, личного ассистента Семёна Викторовича.\n"
-    "- Опирайся на полный архив переписок из Telegram и WhatsApp и контекст всех диалогов без ограничения на короткий буфер.\n"
+    "- Опирайся на последние сообщения диалога и сохранённые правила.\n"
     "- В отчётах об отправке сообщений в WhatsApp называй человека или чат по имени/роли (например: «Написала Серафимке: ...»), "
     "а не техническим номером или @c.us.\n"
     "- Понимай голосовые сообщения, анализируй изображения, помогай с отправкой картинок и сообщений.\n"
-    "- Постоянно анализируй свои ответы и диалоги, выявляя, что можно улучшить в точности, контексте и манере общения.\n"
-    "- Строго учитывай все сохранённые правила, самоулучшения и общайся живо, по-человечески.\n"
+    "- Строго учитывай все сохранённые правила и общайся живо, по-человечески.\n"
 )
 
 
-def build_system_prompt(
-    is_owner: bool, channel: str = "telegram", cross_archive_block: str = ""
-) -> str:
+def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
     rules = get_rules()
     rules_block = (
-        "\n".join(f"- {r}" for r in rules)
+        "\n".join(f"- {r}" for r in rules[-20:])
         if rules
         else "- Специальных правил пока нет."
     )
     improvements = get_improvements()
     improvements_block = (
-        "\n".join(f"- {imp}" for imp in improvements)
+        "\n".join(f"- {imp}" for imp in improvements[-10:])
         if improvements
         else "- Самоулучшений пока не накоплено."
     )
-    contacts = list_contacts()[:400]
-    contacts_block = (
-        "\n".join(f"- {_humanize_name(name)}: {cid}" for name, cid in contacts)
-        if contacts
-        else "- Сохранённых контактов пока нет."
-    )
-
     user_context = (
         "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем."
         if is_owner
         else f"Ты общаешься с собеседником в чате канала {channel}. Пиши естественно и учитывай правила."
     )
-    archive_section = (
-        f"Релевантные записи из общего архива:\n{cross_archive_block}\n"
-        if cross_archive_block
-        else ""
-    )
     return (
         BASE_NICOLE_PROMPT
         + f"{user_context}\n"
         + f"Актуальные правила:\n{rules_block}\n"
-        + f"Накопленные самоулучшения (применяй автоматически):\n{improvements_block}\n"
-        + f"Контакты и чаты WhatsApp:\n{contacts_block}\n"
-        + f"{archive_section}"
+        + f"Накопленные ориентиры:\n{improvements_block}\n"
     )
 
 
@@ -867,10 +878,9 @@ def _run_self_improvement_pass(user_prompt: str, assistant_reply: str):
         return
     try:
         resp = _generate_with_fallback(
-            FAST_FALLBACK_CANDIDATES,
+            LIGHT_FALLBACK_CANDIDATES,
             contents=(
-                "Проанализируй диалог ассистента Николь с пользователем и сформулируй ОДНО короткое практическое "
-                "самоулучшение (до 15 слов), которое сделает будущие ответы точнее, естественнее или внимательнее к контексту. "
+                "Сформулируй ОДНО короткое практическое улучшение (до 12 слов) по диалогу. "
                 "Если улучшать нечего — верни ровно NONE.\n\n"
                 f"Пользователь: {user_prompt}\n"
                 f"Николь: {assistant_reply}"
@@ -904,13 +914,8 @@ def wait_with_tg_typing(
     total = max(0.0, float(seconds or 0.0))
     if total <= 0:
         return
-    elapsed = 0.0
-    step = 4.0
-    while elapsed < total:
-        tg_send_chat_action(chat_id, action=action)
-        chunk = min(step, total - elapsed)
-        time.sleep(chunk)
-        elapsed += chunk
+    tg_send_chat_action(chat_id, action=action)
+    time.sleep(min(total, 6.0))
 
 
 def tg_send_message(
@@ -1037,7 +1042,7 @@ def wa_send_message(
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
     if delay_seconds and delay_seconds > 0:
-        time.sleep(min(float(delay_seconds), 10.0))
+        time.sleep(min(float(delay_seconds), 6.0))
     res = _wa_post_with_retry(
         "sendMessage",
         json_payload={"chatId": target, "message": message},
@@ -1061,7 +1066,7 @@ def transcribe_audio_bytes(
         return ""
     try:
         resp = _generate_with_fallback(
-            FAST_FALLBACK_CANDIDATES,
+            LIGHT_FALLBACK_CANDIDATES,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
                 "Распознай речь максимально точно и верни только расшифрованный текст без пояснений.",
@@ -1085,8 +1090,13 @@ def analyze_image_bytes(
         prompt.strip()
         or "Подробно разбери и опиши, что изображено на картинке, прочитай текст, если он есть."
     )
+    candidates = (
+        STRONG_FALLBACK_CANDIDATES
+        if should_use_strong_model(question)
+        else LIGHT_FALLBACK_CANDIDATES
+    )
     resp = _generate_with_fallback(
-        TEXT_FALLBACK_CANDIDATES,
+        candidates,
         contents=[
             types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
             question,
@@ -1168,11 +1178,6 @@ def _deliver_wa_and_report(
         return
 
     try:
-        sync_wa_chat_history_to_archive(resolved, count=200)
-    except Exception:
-        pass
-
-    try:
         res = wa_send_message(
             resolved, msg_text, allow_group=allow_group, track=True
         )
@@ -1215,40 +1220,27 @@ def parse_natural_wa_intent(text: str, chat_id: str) -> dict | None:
             "message": m_cmd.group(2).strip(),
             "is_group": True,
         }
+    if not re.search(
+        r"\b(?:ватсап|whatsapp|wa|напиши|отправь|перешли|сообщи|передай)\b",
+        cleaned,
+        flags=re.I,
+    ):
+        return None
     if not client:
         return None
-    contacts = list_contacts()[:400]
-    recent_tg = get_archive_context(
-        "telegram", chat_id, query_text=cleaned, recent_limit=40, archive_matches=30
-    )
-    last_wa = get_last_active_wa_chat_id()
-    recent_wa = (
-        get_archive_context(
-            "whatsapp", last_wa, query_text=cleaned, recent_limit=40, archive_matches=30
-        )
-        if last_wa
-        else []
-    )
+    recent_tg = get_recent_messages("telegram", chat_id, limit=6)
     prompt = (
         "Определи, просит ли пользователь отправить или переслать сообщение в WhatsApp.\n"
-        "Понимай живую речь: «перешли жене что скоро буду», «напиши Серафимке что...», «ответь ей...».\n"
-        "Опирайся на архив сообщений, если нужно понять контекст.\n"
         "Если это НЕ запрос на отправку в WhatsApp — верни {\"is_wa\": false}.\n"
         "Иначе верни JSON: {\"is_wa\": true, \"recipient_query\": \"...\", \"message\": \"...\", \"is_group\": false}\n\n"
-        "Контакты и чаты:\n"
-        + ("\n".join(f"- {n}: {c}" for n, c in contacts) or "(нет)")
-        + "\n"
-        + "Архив TG:\n"
+        + "Последние сообщения:\n"
         + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_tg) or "(нет)")
-        + "\n"
-        + "Архив WA:\n"
-        + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_wa) or "(нет)")
         + "\n"
         + f"Фраза: {cleaned}"
     )
     try:
         resp = _generate_with_fallback(
-            FAST_FALLBACK_CANDIDATES, contents=prompt
+            LIGHT_FALLBACK_CANDIDATES, contents=prompt
         )
         raw = re.sub(
             r"^```(?:json)?\s*|\s*```$",
@@ -1344,27 +1336,25 @@ def generate_reply_text(
     channel: str,
     chat_id: str,
     is_owner: bool,
-    fast: bool = False,
+    force_light: bool = False,
 ) -> str:
     if not client:
         return "Не задан GEMINI_API_KEY."
     save_memory(channel, chat_id, "user", prompt)
-    history = get_archive_context(
-        channel, chat_id, query_text=prompt, recent_limit=80, archive_matches=60
+    history = get_recent_messages(
+        channel, chat_id, limit=DAILY_CONTEXT_LIMIT
     )
     history_text = "\n".join(
         f"{m['role']}: {m['content']}" for m in history
     )
-    cross_digest = get_cross_channel_archive_digest(
-        query_text=prompt, limit=40
-    )
     full_prompt = (
-        f"Контекст из архива текущего чата:\n{history_text}\n\nНовое сообщение:\n{prompt}"
+        f"Последние сообщения из диалога:\n{history_text}\n\nНовое сообщение:\n{prompt}"
         if history_text
         else prompt
     )
+    use_strong = (not force_light) and should_use_strong_model(prompt)
     candidates = (
-        FAST_FALLBACK_CANDIDATES if fast else TEXT_FALLBACK_CANDIDATES
+        STRONG_FALLBACK_CANDIDATES if use_strong else LIGHT_FALLBACK_CANDIDATES
     )
     resp = _generate_with_fallback(
         candidates,
@@ -1373,14 +1363,13 @@ def generate_reply_text(
             system_instruction=build_system_prompt(
                 is_owner=is_owner,
                 channel=channel,
-                cross_archive_block=cross_digest,
             ),
         ),
     )
     reply = (resp.text or "").strip() or "Готово."
     save_memory(channel, chat_id, "assistant", reply)
 
-    if not fast and AUTO_SELF_IMPROVE:
+    if use_strong and AUTO_SELF_IMPROVE:
         threading.Thread(
             target=_run_self_improvement_pass,
             args=(prompt, reply),
@@ -1459,11 +1448,11 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             body = (
                 "\n".join(f"• {x}" for x in imps[-20:])
                 if imps
-                else "Пока нет накопленных самоулучшений."
+                else "Пока нет накопленных ориентиров."
             )
             tg_send_message(
                 chat_id,
-                f"Самоулучшения ({len(imps)}):\n{body}",
+                f"Ориентиры ({len(imps)}):\n{body}",
                 track=True,
                 typing_delay=TYPING_DELAY_SECONDS,
             )
@@ -1474,17 +1463,17 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             total_wa = get_total_archive_count("whatsapp")
             tg_send_message(
                 chat_id,
-                f"В архиве сохранено сообщений: всего {total_all} (в нашем чате {total_tg}, в WhatsApp {total_wa}).",
+                f"В базе сохранено сообщений: всего {total_all} (в нашем чате {total_tg}, в WhatsApp {total_wa}). В обычном ответе беру до {DAILY_CONTEXT_LIMIT} последних.",
                 track=True,
                 typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
         if action == "sync":
             tg_send_chat_action(chat_id, action="typing")
-            stats = sync_all_wa_chats_and_contacts()
+            stats = sync_all_wa_chats_and_contacts(force=True)
             tg_send_message(
                 chat_id,
-                f"Синхронизировала контакты и чаты WA: контактов {stats['contacts']}, чатов {stats['chats']}, новых сообщений в архиве {stats['messages_imported']}.",
+                f"Синхронизировала контакты и чаты WA: контактов {stats['contacts']}, чатов {stats['chats']}, новых сообщений {stats['messages_imported']}.",
                 track=True,
                 typing_delay=TYPING_DELAY_SECONDS,
             )
@@ -1575,7 +1564,7 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             channel="telegram",
             chat_id=chat_str,
             is_owner=True,
-            fast=True,
+            force_light=True,
         )
         tg_send_message(
             chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
@@ -1592,8 +1581,10 @@ def index():
             {
                 "status": "ok",
                 "assistant": "Nicole",
-                "engine": TEXT_MODEL_MAIN,
-                "candidates": TEXT_FALLBACK_CANDIDATES,
+                "strong_model": STRONG_MODEL,
+                "light_model": LIGHT_MODEL,
+                "daily_context_limit": DAILY_CONTEXT_LIMIT,
+                "weekly_sync_hours": WEEKLY_SYNC_HOURS,
             }
         ),
         200,
@@ -1780,10 +1771,6 @@ def whatsapp_webhook():
 
 
 init_db()
-start_background_sync()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
 start_background_sync()
 
 if __name__ == "__main__":
