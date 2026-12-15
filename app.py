@@ -11,9 +11,9 @@ app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-carbon").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_ALLOWED_USER_ID = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").strip()
-GREEN_API_ID_INSTANCE = os.environ.get("GREEN_API_ID_INSTANCE", "").strip()
-GREEN_API_TOKEN_INSTANCE = os.environ.get("GREEN_API_TOKEN_INSTANCE", "").strip()
+TELEGRAM_ALLOWED_USER_ID = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "957254500").strip()
+GREEN_API_ID_INSTANCE = os.environ.get("GREEN_API_ID_INSTANCE", "720122849279").strip()
+GREEN_API_TOKEN_INSTANCE = os.environ.get("GREEN_API_TOKEN_INSTANCE", "4d07b7443fd14d759c43941b6d1ddf2133cce41a73b94d4b3").strip()
 GREEN_API_URL = os.environ.get("GREEN_API_URL", "https://7201.api.green-api.com").strip()
 DB_PATH = os.environ.get("DB_PATH", "./nikol.db").strip()
 
@@ -100,7 +100,7 @@ def send_whatsapp_message(phone_or_chat: str, text: str):
     if not GREEN_API_ID_INSTANCE or not GREEN_API_TOKEN_INSTANCE:
         return "GREEN API не настроен."
     chat_id = phone_or_chat if "@" in phone_or_chat else f"{phone_or_chat}@c.us"
-    base_url = GREEN_API_URL.rstrip("/") or "https://api.green-api.com"
+    base_url = GREEN_API_URL.rstrip("/") or "https://7201.api.green-api.com"
     url = (
         f"{base_url}/waInstance{GREEN_API_ID_INSTANCE}"
         f"/sendMessage/{GREEN_API_TOKEN_INSTANCE}"
@@ -184,6 +184,7 @@ def telegram_webhook():
 @app.post("/whatsapp/webhook")
 def whatsapp_webhook():
     payload = request.get_json(silent=True) or {}
+    print("WA PAYLOAD:", payload, flush=True)
     if payload:
         threading.Thread(target=process_whatsapp_update, args=(payload,), daemon=True).start()
     return jsonify({"ok": True, "received": bool(payload)})
