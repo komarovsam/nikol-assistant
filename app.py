@@ -28,6 +28,24 @@ IMAGE_MODEL = (
     or "gemini-nano-banana-3"
 ).strip()
 
+TEXT_FALLBACK_CANDIDATES = [
+    TEXT_MODEL_MAIN,
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+]
+FAST_FALLBACK_CANDIDATES = [
+    TEXT_MODEL_FAST,
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    TEXT_MODEL_MAIN,
+]
+IMAGE_FALLBACK_CANDIDATES = [
+    IMAGE_MODEL,
+    "gemini-nano-banana",
+    "imagen-3.0-generate-002",
+]
+
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
 TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
 ALLOWED_USER_ID_RAW = (
@@ -48,19 +66,36 @@ GREENAPI_TOKEN = (
     or ""
 ).strip()
 
-_custom_base = (os.getenv("GREENAPI_BASE_URL") or os.getenv("GREEN_API_API_URL") or "").strip().rstrip("/")
+_custom_base = (
+    os.getenv("GREENAPI_BASE_URL")
+    or os.getenv("GREEN_API_API_URL")
+    or ""
+).strip().rstrip("/")
 _prefix = GREENAPI_INSTANCE_ID[:4] if len(GREENAPI_INSTANCE_ID) >= 4 else ""
 GREENAPI_BASE_URLS = (
     [_custom_base]
     if _custom_base
-    else [u for u in [f"https://{_prefix}.api.green-api.com" if _prefix else "", "https://api.green-api.com"] if u]
+    else [
+        u
+        for u in [
+            f"https://{_prefix}.api.green-api.com" if _prefix else "",
+            "https://api.green-api.com",
+        ]
+        if u
+    ]
 )
 
 DB_PATH = os.getenv("DB_PATH") or "nikol.db"
 WA_CONTACTS_JSON = os.getenv("WA_CONTACTS_JSON", "")
-AUTO_SYNC_WA_CONTACTS = (os.getenv("AUTO_SYNC_WA_CONTACTS") or "1").strip().lower() not in ("0", "false", "no")
-AUTO_SELF_IMPROVE = (os.getenv("AUTO_SELF_IMPROVE") or "1").strip().lower() not in ("0", "false", "no")
-FORWARD_ALL_WA_CHATS = (os.getenv("FORWARD_ALL_WA_CHATS") or "1").strip().lower() not in ("0", "false", "no")
+AUTO_SYNC_WA_CONTACTS = (
+    os.getenv("AUTO_SYNC_WA_CONTACTS") or "1"
+).strip().lower() not in ("0", "false", "no")
+AUTO_SELF_IMPROVE = (
+    os.getenv("AUTO_SELF_IMPROVE") or "1"
+).strip().lower() not in ("0", "false", "no")
+FORWARD_ALL_WA_CHATS = (
+    os.getenv("FORWARD_ALL_WA_CHATS") or "1"
+).strip().lower() not in ("0", "false", "no")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _DB_INITIALIZED = False
@@ -124,7 +159,34 @@ def _humanize_name(raw: str) -> str:
         return ""
     if cleaned.lower() in ROLE_ALIASES:
         return cleaned.capitalize()
-    return " ".join(part.capitalize() if not part.isupper() else part for part in cleaned.split(" "))
+    return " ".join(
+        part.capitalize() if not part.isupper() else part
+        for part in cleaned.split(" ")
+    )
+
+
+def _generate_with_fallback(candidates: list[str], contents, config=None):
+    if not client:
+        raise RuntimeError("Не задан GEMINI_API_KEY")
+    seen = set()
+    ordered = [m for m in candidates if m and not (m in seen or seen.add(m))]
+    last_exc = None
+    for model_name in ordered:
+        try:
+            if config is not None:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+            )
+        except Exception as exc:
+            last_exc = exc
+            print(f"GEMINI MODEL [{model_name}] FALLBACK: {exc}", flush=True)
+    raise last_exc
 
 
 def init_db(force: bool = False):
@@ -135,8 +197,14 @@ def init_db(force: bool = False):
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY AUTOINCREMENT, rule_text TEXT NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS improvements (id INTEGER PRIMARY KEY AUTOINCREMENT, improvement_text TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rules ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, rule_text TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS improvements ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, improvement_text TEXT NOT NULL)"
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memory (
@@ -149,9 +217,13 @@ def init_db(force: bool = False):
             )
             """
         )
-        mem_cols = [r[1] for r in conn.execute("PRAGMA table_info(memory)").fetchall()]
+        mem_cols = [
+            r[1] for r in conn.execute("PRAGMA table_info(memory)").fetchall()
+        ]
         if "created_at" not in mem_cols:
-            conn.execute("ALTER TABLE memory ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+            conn.execute(
+                "ALTER TABLE memory ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+            )
 
         conn.execute(
             """
@@ -163,11 +235,18 @@ def init_db(force: bool = False):
             )
             """
         )
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(pending_state)").fetchall()]
+        cols = [
+            r[1]
+            for r in conn.execute("PRAGMA table_info(pending_state)").fetchall()
+        ]
         if "pending_wa_recipient" not in cols:
-            conn.execute("ALTER TABLE pending_state ADD COLUMN pending_wa_recipient TEXT")
+            conn.execute(
+                "ALTER TABLE pending_state ADD COLUMN pending_wa_recipient TEXT"
+            )
         if "pending_wa_message" not in cols:
-            conn.execute("ALTER TABLE pending_state ADD COLUMN pending_wa_message TEXT")
+            conn.execute(
+                "ALTER TABLE pending_state ADD COLUMN pending_wa_message TEXT"
+            )
 
         conn.execute(
             """
@@ -212,11 +291,15 @@ def set_pending_image_topic(chat_id: str, topic: str | None):
                 (str(chat_id), topic, rec, msg),
             )
         else:
-            conn.execute("DELETE FROM pending_state WHERE chat_id = ?", (str(chat_id),))
+            conn.execute(
+                "DELETE FROM pending_state WHERE chat_id = ?", (str(chat_id),)
+            )
         conn.commit()
 
 
-def set_pending_wa_send(chat_id: str, recipient_label: str | None, message_text: str | None):
+def set_pending_wa_send(
+    chat_id: str, recipient_label: str | None, message_text: str | None
+):
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         existing = conn.execute(
@@ -236,7 +319,9 @@ def set_pending_wa_send(chat_id: str, recipient_label: str | None, message_text:
                 (str(chat_id), img_topic, recipient_label, message_text),
             )
         else:
-            conn.execute("DELETE FROM pending_state WHERE chat_id = ?", (str(chat_id),))
+            conn.execute(
+                "DELETE FROM pending_state WHERE chat_id = ?", (str(chat_id),)
+            )
         conn.commit()
 
 
@@ -281,7 +366,9 @@ def reset_rules():
 def get_improvements() -> list[str]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT improvement_text FROM improvements ORDER BY id ASC").fetchall()
+        rows = conn.execute(
+            "SELECT improvement_text FROM improvements ORDER BY id ASC"
+        ).fetchall()
     return [r[0] for r in rows]
 
 
@@ -293,11 +380,15 @@ def add_improvement(text_item: str):
     if cleaned.lower() in [x.lower() for x in get_improvements()]:
         return
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("INSERT INTO improvements (improvement_text) VALUES (?)", (cleaned,))
+        conn.execute(
+            "INSERT INTO improvements (improvement_text) VALUES (?)", (cleaned,)
+        )
         conn.commit()
 
 
-def record_sent_message(channel: str, chat_id: str, message_id: str | None, text_preview: str = ""):
+def record_sent_message(
+    channel: str, chat_id: str, message_id: str | None, text_preview: str = ""
+):
     if not message_id:
         return
     init_db()
@@ -322,7 +413,13 @@ def save_memory(channel: str, chat_id: str, role: str, content: str):
         conn.commit()
 
 
-def get_archive_context(channel: str, chat_id: str, query_text: str = "", recent_limit: int = 60, archive_matches: int = 40) -> list[dict]:
+def get_archive_context(
+    channel: str,
+    chat_id: str,
+    query_text: str = "",
+    recent_limit: int = 80,
+    archive_matches: int = 60,
+) -> list[dict]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         recent_rows = conn.execute(
@@ -340,9 +437,13 @@ def get_archive_context(channel: str, chat_id: str, query_text: str = "", recent
             for w in re.findall(r"[а-яёa-z0-9]{3,}", query_text or "", flags=re.I)
         ]
         if keywords:
-            unique_kw = list(dict.fromkeys(keywords))[:10]
+            unique_kw = list(dict.fromkeys(keywords))[:12]
             clauses = " OR ".join("LOWER(content) LIKE ?" for _ in unique_kw)
-            params = [channel, str(chat_id)] + [f"%{kw}%" for kw in unique_kw] + [archive_matches]
+            params = (
+                [channel, str(chat_id)]
+                + [f"%{kw}%" for kw in unique_kw]
+                + [archive_matches]
+            )
             matched_rows = conn.execute(
                 f"""
                 SELECT id, role, content FROM memory
@@ -361,12 +462,17 @@ def get_archive_context(channel: str, chat_id: str, query_text: str = "", recent
     return [combined_by_id[k] for k in sorted(combined_by_id.keys())]
 
 
-def get_cross_channel_archive_digest(query_text: str = "", limit: int = 25) -> str:
+def get_cross_channel_archive_digest(
+    query_text: str = "", limit: int = 40
+) -> str:
     init_db()
-    keywords = [w.lower() for w in re.findall(r"[а-яёa-z0-9]{3,}", query_text or "", flags=re.I)]
+    keywords = [
+        w.lower()
+        for w in re.findall(r"[а-яёa-z0-9]{3,}", query_text or "", flags=re.I)
+    ]
     with sqlite3.connect(DB_PATH) as conn:
         if keywords:
-            unique_kw = list(dict.fromkeys(keywords))[:8]
+            unique_kw = list(dict.fromkeys(keywords))[:10]
             clauses = " OR ".join("LOWER(content) LIKE ?" for _ in unique_kw)
             rows = conn.execute(
                 f"""
@@ -392,7 +498,9 @@ def get_cross_channel_archive_digest(query_text: str = "", limit: int = 25) -> s
     return "\n".join(lines)
 
 
-def get_total_archive_count(channel: str | None = None, chat_id: str | None = None) -> int:
+def get_total_archive_count(
+    channel: str | None = None, chat_id: str | None = None
+) -> int:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         if channel and chat_id:
@@ -401,7 +509,9 @@ def get_total_archive_count(channel: str | None = None, chat_id: str | None = No
                 (channel, str(chat_id)),
             ).fetchone()
         elif channel:
-            row = conn.execute("SELECT COUNT(*) FROM memory WHERE channel = ?", (channel,)).fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) FROM memory WHERE channel = ?", (channel,)
+            ).fetchone()
         else:
             row = conn.execute("SELECT COUNT(*) FROM memory").fetchone()
     return int(row[0] if row else 0)
@@ -435,7 +545,9 @@ def delete_contact(name: str) -> bool:
 def list_contacts() -> list[tuple[str, str]]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
-        return conn.execute("SELECT name, phone_or_chat_id FROM contacts ORDER BY id DESC").fetchall()
+        return conn.execute(
+            "SELECT name, phone_or_chat_id FROM contacts ORDER BY id DESC"
+        ).fetchall()
 
 
 def find_contact_name_by_chat_id(chat_id: str) -> str | None:
@@ -449,7 +561,9 @@ def find_contact_name_by_chat_id(chat_id: str) -> str | None:
 
 
 def format_contact_label(chat_id: str, explicit_name: str = "") -> str:
-    if explicit_name and not re.fullmatch(r"[+\d\s()-@c.usg]+", explicit_name.strip()):
+    if explicit_name and not re.fullmatch(
+        r"[+\d\s()-@c.usg]+", explicit_name.strip()
+    ):
         return _humanize_name(explicit_name)
     found_name = find_contact_name_by_chat_id(chat_id)
     if found_name:
@@ -466,7 +580,10 @@ def _wa_get_with_retry(method: str, timeout: int = 12):
                 if r.status_code == 200:
                     return r.json()
             except Exception as exc:
-                print(f"WA GET {method} [{base_url}] try {attempt+1} error: {exc}", flush=True)
+                print(
+                    f"WA GET {method} [{base_url}] try {attempt+1} error: {exc}",
+                    flush=True,
+                )
                 time.sleep(0.5)
     return None
 
@@ -481,10 +598,15 @@ def sync_wa_chat_history_to_archive(chat_id: str, count: int = 200) -> int:
     for base_url in GREENAPI_BASE_URLS:
         url = f"{base_url}/waInstance{GREENAPI_INSTANCE_ID}/getChatHistory/{GREENAPI_TOKEN}"
         try:
-            r = requests.post(url, json={"chatId": norm_chat, "count": count}, timeout=(8, 25))
+            r = requests.post(
+                url, json={"chatId": norm_chat, "count": count}, timeout=(8, 25)
+            )
             if r.status_code == 200 and isinstance(r.json(), list):
                 existing_texts = {
-                    m["content"] for m in get_archive_context("whatsapp", norm_chat, recent_limit=1000, archive_matches=1)
+                    m["content"]
+                    for m in get_archive_context(
+                        "whatsapp", norm_chat, recent_limit=1000, archive_matches=1
+                    )
                 }
                 for msg in reversed(r.json()):
                     if not isinstance(msg, dict):
@@ -494,15 +616,24 @@ def sync_wa_chat_history_to_archive(chat_id: str, count: int = 200) -> int:
                     if msg_type == "textMessage":
                         body = (msg.get("textMessage") or "").strip()
                     elif msg_type == "extendedTextMessage":
-                        body = ((msg.get("extendedTextMessageData") or {}).get("text") or "").strip()
+                        body = (
+                            (msg.get("extendedTextMessageData") or {}).get("text")
+                            or ""
+                        ).strip()
                     if body and body not in existing_texts:
-                        role = "assistant" if msg.get("type") == "outgoing" else "user"
+                        role = (
+                            "assistant"
+                            if msg.get("type") == "outgoing"
+                            else "user"
+                        )
                         save_memory("whatsapp", norm_chat, role, body)
                         existing_texts.add(body)
                         imported += 1
                 break
         except Exception as exc:
-            print(f"WA CHAT HISTORY SYNC ERROR [{norm_chat}]: {exc}", flush=True)
+            print(
+                f"WA CHAT HISTORY SYNC ERROR [{norm_chat}]: {exc}", flush=True
+            )
     return imported
 
 
@@ -527,14 +658,19 @@ def sync_contacts_from_sources() -> int:
         try:
             items = _wa_get_with_retry("getContacts", timeout=15)
             if isinstance(items, list):
-                for item in items[:3000]:
+                for item in items[:5000]:
                     if not isinstance(item, dict):
                         continue
                     chat_id = (item.get("id") or "").strip()
                     if not chat_id:
                         continue
                     norm_cid = normalize_any_wa_chat_id(chat_id) or chat_id
-                    for field_name in ("name", "contactName", "pushname", "shortName"):
+                    for field_name in (
+                        "name",
+                        "contactName",
+                        "pushname",
+                        "shortName",
+                    ):
                         val = (item.get(field_name) or "").strip()
                         if val:
                             try:
@@ -554,7 +690,7 @@ def sync_all_wa_chats_and_contacts() -> dict:
     if GREENAPI_INSTANCE_ID and GREENAPI_TOKEN:
         chats = _wa_get_with_retry("getChats", timeout=15)
         if isinstance(chats, list):
-            for ch in chats[:100]:
+            for ch in chats[:200]:
                 if not isinstance(ch, dict):
                     continue
                 cid = (ch.get("id") or "").strip()
@@ -578,7 +714,9 @@ def sync_all_wa_chats_and_contacts() -> dict:
 
 def start_background_sync():
     try:
-        threading.Thread(target=sync_all_wa_chats_and_contacts, daemon=True).start()
+        threading.Thread(
+            target=sync_all_wa_chats_and_contacts, daemon=True
+        ).start()
     except Exception as exc:
         print(f"BACKGROUND SYNC START ERROR: {exc}", flush=True)
 
@@ -592,15 +730,36 @@ def get_last_active_wa_chat_id() -> str | None:
     return row[0] if row and row[0] else None
 
 
-def find_contact_chat_id(name_query: str, allow_group: bool = True) -> str | None:
+def find_contact_chat_id(
+    name_query: str, allow_group: bool = True
+) -> str | None:
     q = re.sub(r"\s+", " ", (name_query or "").strip()).lower()
     if not q:
         return None
-    if re.fullmatch(r"[+\d\s()-]{7,20}", q) or "@c.us" in q or "@g.us" in q:
-        norm = normalize_any_wa_chat_id(q) if allow_group else normalize_private_phone_or_chat_id(q)
+    if (
+        re.fullmatch(r"[+\d\s()-]{7,20}", q)
+        or "@c.us" in q
+        or "@g.us" in q
+    ):
+        norm = (
+            normalize_any_wa_chat_id(q)
+            if allow_group
+            else normalize_private_phone_or_chat_id(q)
+        )
         return norm or None
 
-    if q in ("ей", "ему", "её", "ее", "нему", "ней", "ней же", "ему же", "последнему собеседнику", "собеседнику"):
+    if q in (
+        "ей",
+        "ему",
+        "её",
+        "ее",
+        "нему",
+        "ней",
+        "ней же",
+        "ему же",
+        "последнему собеседнику",
+        "собеседнику",
+    ):
         last_wa = get_last_active_wa_chat_id()
         if last_wa:
             return last_wa
@@ -627,11 +786,19 @@ def find_contact_chat_id(name_query: str, allow_group: bool = True) -> str | Non
             if cand in name or name in cand:
                 return chat_id
     for cand in candidates:
-        stem = cand[:-2] if len(cand) >= 5 else (cand[:-1] if len(cand) >= 4 else cand)
+        stem = (
+            cand[:-2]
+            if len(cand) >= 5
+            else (cand[:-1] if len(cand) >= 4 else cand)
+        )
         for name, chat_id in contacts:
             if not allow_group and is_wa_group_chat(chat_id):
                 continue
-            name_stem = name[:-2] if len(name) >= 5 else (name[:-1] if len(name) >= 4 else name)
+            name_stem = (
+                name[:-2]
+                if len(name) >= 5
+                else (name[:-1] if len(name) >= 4 else name)
+            )
             if name.startswith(stem) or cand.startswith(name_stem):
                 return chat_id
     return None
@@ -650,27 +817,45 @@ BASE_NICOLE_PROMPT = (
 )
 
 
-def build_system_prompt(is_owner: bool, channel: str = "telegram", cross_archive_block: str = "") -> str:
+def build_system_prompt(
+    is_owner: bool, channel: str = "telegram", cross_archive_block: str = ""
+) -> str:
     rules = get_rules()
-    rules_block = "\n".join(f"- {r}" for r in rules) if rules else "- Специальных правил пока нет."
+    rules_block = (
+        "\n".join(f"- {r}" for r in rules)
+        if rules
+        else "- Специальных правил пока нет."
+    )
     improvements = get_improvements()
-    improvements_block = "\n".join(f"- {imp}" for imp in improvements) if improvements else "- Самоулучшений пока не накоплено."
-    contacts = list_contacts()[:300]
-    contacts_block = "\n".join(f"- {_humanize_name(name)}: {cid}" for name, cid in contacts) if contacts else "- Сохранённых контактов пока нет."
+    improvements_block = (
+        "\n".join(f"- {imp}" for imp in improvements)
+        if improvements
+        else "- Самоулучшений пока не накоплено."
+    )
+    contacts = list_contacts()[:400]
+    contacts_block = (
+        "\n".join(f"- {_humanize_name(name)}: {cid}" for name, cid in contacts)
+        if contacts
+        else "- Сохранённых контактов пока нет."
+    )
 
     user_context = (
         "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем."
         if is_owner
         else f"Ты общаешься с собеседником в чате канала {channel}. Пиши естественно и учитывай правила."
     )
-    archive_section = f"Релевантные записи из общего архива:\n{cross_archive_block}\n" if cross_archive_block else ""
+    archive_section = (
+        f"Релевантные записи из общего архива:\n{cross_archive_block}\n"
+        if cross_archive_block
+        else ""
+    )
     return (
         BASE_NICOLE_PROMPT
         + f"{user_context}\n"
-        f"Актуальные правила:\n{rules_block}\n"
-        f"Накопленные самоулучшения (применяй автоматически):\n{improvements_block}\n"
-        f"Контакты и чаты WhatsApp:\n{contacts_block}\n"
-        f"{archive_section}"
+        + f"Актуальные правила:\n{rules_block}\n"
+        + f"Накопленные самоулучшения (применяй автоматически):\n{improvements_block}\n"
+        + f"Контакты и чаты WhatsApp:\n{contacts_block}\n"
+        + f"{archive_section}"
     )
 
 
@@ -678,8 +863,8 @@ def _run_self_improvement_pass(user_prompt: str, assistant_reply: str):
     if not AUTO_SELF_IMPROVE or not client:
         return
     try:
-        resp = client.models.generate_content(
-            model=TEXT_MODEL_FAST,
+        resp = _generate_with_fallback(
+            FAST_FALLBACK_CANDIDATES,
             contents=(
                 "Проанализируй диалог ассистента Николь с пользователем и сформулируй ОДНО короткое практическое "
                 "самоулучшение (до 15 слов), которое сделает будущие ответы точнее, естественнее или внимательнее к контексту. "
@@ -711,7 +896,9 @@ def tg_send_message(chat_id: int | str, text: str, track: bool = False):
         print(f"TG SEND ERROR: {exc}", flush=True)
 
 
-def tg_send_photo_bytes(chat_id: int | str, img_bytes: bytes, caption: str = "", track: bool = False):
+def tg_send_photo_bytes(
+    chat_id: int | str, img_bytes: bytes, caption: str = "", track: bool = False
+):
     if not TELEGRAM_BOT_TOKEN:
         return
     try:
@@ -723,7 +910,9 @@ def tg_send_photo_bytes(chat_id: int | str, img_bytes: bytes, caption: str = "",
         )
         if track and r.status_code == 200:
             msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
-            record_sent_message("telegram", str(chat_id), msg_id, caption or "[image]")
+            record_sent_message(
+                "telegram", str(chat_id), msg_id, caption or "[image]"
+            )
     except Exception as exc:
         print(f"TG SEND PHOTO ERROR: {exc}", flush=True)
 
@@ -750,32 +939,56 @@ def tg_download_file(file_id: str) -> bytes | None:
         return None
 
 
-def _wa_post_with_retry(method: str, *, json_payload=None, files=None, data=None, timeout=30):
+def _wa_post_with_retry(
+    method: str, *, json_payload=None, files=None, data=None, timeout=30
+):
     if not GREENAPI_INSTANCE_ID or not GREENAPI_TOKEN:
-        raise RuntimeError("Не заданы GREEN_API_ID_INSTANCE / GREEN_API_TOKEN_INSTANCE")
+        raise RuntimeError(
+            "Не заданы GREEN_API_ID_INSTANCE / GREEN_API_TOKEN_INSTANCE"
+        )
     last_exc = None
     for base_url in GREENAPI_BASE_URLS:
         url = f"{base_url}/waInstance{GREENAPI_INSTANCE_ID}/{method}/{GREENAPI_TOKEN}"
         for attempt in range(2):
             try:
                 if files is not None:
-                    r = requests.post(url, data=data, files=files, timeout=(10, timeout))
+                    r = requests.post(
+                        url, data=data, files=files, timeout=(10, timeout)
+                    )
                 else:
-                    r = requests.post(url, json=json_payload, timeout=(8, timeout))
-                print(f"WA {method} [{base_url}] try {attempt+1}: {r.status_code} {r.text}", flush=True)
+                    r = requests.post(
+                        url, json=json_payload, timeout=(8, timeout)
+                    )
+                print(
+                    f"WA {method} [{base_url}] try {attempt+1}: {r.status_code} {r.text}",
+                    flush=True,
+                )
                 return {"status": r.status_code, "body": r.text}
             except Exception as exc:
                 last_exc = exc
-                print(f"WA {method} [{base_url}] try {attempt+1} error: {exc}", flush=True)
+                print(
+                    f"WA {method} [{base_url}] try {attempt+1} error: {exc}",
+                    flush=True,
+                )
                 time.sleep(1)
     raise last_exc
 
 
-def wa_send_message(chat_id: str, message: str, allow_group: bool = True, track: bool = False) -> dict:
-    target = normalize_any_wa_chat_id(chat_id) if allow_group else normalize_private_phone_or_chat_id(chat_id)
+def wa_send_message(
+    chat_id: str, message: str, allow_group: bool = True, track: bool = False
+) -> dict:
+    target = (
+        normalize_any_wa_chat_id(chat_id)
+        if allow_group
+        else normalize_private_phone_or_chat_id(chat_id)
+    )
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
-    res = _wa_post_with_retry("sendMessage", json_payload={"chatId": target, "message": message}, timeout=25)
+    res = _wa_post_with_retry(
+        "sendMessage",
+        json_payload={"chatId": target, "message": message},
+        timeout=25,
+    )
     if track and res["status"] == 200:
         try:
             msg_id = (json.loads(res["body"]) or {}).get("idMessage")
@@ -787,12 +1000,14 @@ def wa_send_message(chat_id: str, message: str, allow_group: bool = True, track:
     return res
 
 
-def transcribe_audio_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+def transcribe_audio_bytes(
+    audio_bytes: bytes, mime_type: str = "audio/ogg"
+) -> str:
     if not client or not audio_bytes:
         return ""
     try:
-        resp = client.models.generate_content(
-            model=TEXT_MODEL_FAST,
+        resp = _generate_with_fallback(
+            FAST_FALLBACK_CANDIDATES,
             contents=[
                 types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
                 "Распознай речь максимально точно и верни только расшифрованный текст без пояснений.",
@@ -804,18 +1019,28 @@ def transcribe_audio_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> 
         return ""
 
 
-def analyze_image_bytes(img_bytes: bytes, mime_type: str = "image/jpeg", prompt: str = "", is_owner: bool = True) -> str:
+def analyze_image_bytes(
+    img_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    prompt: str = "",
+    is_owner: bool = True,
+) -> str:
     if not client or not img_bytes:
         return "Не удалось прочитать изображение."
-    question = prompt.strip() or "Подробно разбери и опиши, что изображено на картинке, прочитай текст, если он есть."
-    resp = client.models.generate_content(
-        model=TEXT_MODEL_MAIN,
+    question = (
+        prompt.strip()
+        or "Подробно разбери и опиши, что изображено на картинке, прочитай текст, если он есть."
+    )
+    resp = _generate_with_fallback(
+        TEXT_FALLBACK_CANDIDATES,
         contents=[
             types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
             question,
         ],
         config=types.GenerateContentConfig(
-            system_instruction=build_system_prompt(is_owner=is_owner, channel="telegram"),
+            system_instruction=build_system_prompt(
+                is_owner=is_owner, channel="telegram"
+            ),
         ),
     )
     return (resp.text or "").strip() or "Готово."
@@ -824,36 +1049,52 @@ def analyze_image_bytes(img_bytes: bytes, mime_type: str = "image/jpeg", prompt:
 def generate_image_bytes(prompt_text: str) -> bytes | None:
     if not client or not prompt_text.strip():
         return None
-    try:
-        resp = client.models.generate_content(
-            model=IMAGE_MODEL,
-            contents=prompt_text.strip(),
-            config=types.GenerateContentConfig(
-                response_modalities=["IMAGE", "TEXT"],
-            ),
-        )
-        candidates = getattr(resp, "candidates", None) or []
-        for cand in candidates:
-            content = getattr(cand, "content", None)
-            for part in getattr(content, "parts", None) or []:
-                inline = getattr(part, "inline_data", None)
-                if inline and getattr(inline, "data", None):
-                    data = inline.data
-                    if isinstance(data, bytes):
-                        return data
-                    if isinstance(data, str):
-                        return base64.b64decode(data)
-    except Exception as exc:
-        print(f"IMAGE GEN ERROR: {exc}", flush=True)
+    seen = set()
+    ordered = [
+        m
+        for m in IMAGE_FALLBACK_CANDIDATES
+        if m and not (m in seen or seen.add(m))
+    ]
+    for model_name in ordered:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt_text.strip(),
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE", "TEXT"],
+                ),
+            )
+            candidates = getattr(resp, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                for part in getattr(content, "parts", None) or []:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        data = inline.data
+                        if isinstance(data, bytes):
+                            return data
+                        if isinstance(data, str):
+                            return base64.b64decode(data)
+        except Exception as exc:
+            print(f"IMAGE GEN [{model_name}] ERROR: {exc}", flush=True)
     return None
 
 
-def _deliver_wa_and_report(tg_chat_id: int | str, recipient_query: str, msg_text: str, allow_group: bool = True):
+def _deliver_wa_and_report(
+    tg_chat_id: int | str,
+    recipient_query: str,
+    msg_text: str,
+    allow_group: bool = True,
+):
     resolved = find_contact_chat_id(recipient_query, allow_group=allow_group)
-    label = format_contact_label(resolved or "", explicit_name=recipient_query)
+    label = format_contact_label(
+        resolved or "", explicit_name=recipient_query
+    )
 
     if not resolved:
-        set_pending_wa_send(str(tg_chat_id), recipient_query or "контакт", msg_text)
+        set_pending_wa_send(
+            str(tg_chat_id), recipient_query or "контакт", msg_text
+        )
         tg_send_message(
             tg_chat_id,
             f"Не нашла контакт «{recipient_query or 'получателя'}». Подскажи номер — сохраню и сразу отправлю.",
@@ -872,16 +1113,26 @@ def _deliver_wa_and_report(tg_chat_id: int | str, recipient_query: str, msg_text
         pass
 
     try:
-        res = wa_send_message(resolved, msg_text, allow_group=allow_group, track=True)
+        res = wa_send_message(
+            resolved, msg_text, allow_group=allow_group, track=True
+        )
         if res["status"] == 200:
             set_pending_wa_send(str(tg_chat_id), None, None)
             report = f"Написала {label}: «{msg_text}»."
             save_memory("telegram", str(tg_chat_id), "assistant", report)
             tg_send_message(tg_chat_id, report, track=True)
         else:
-            tg_send_message(tg_chat_id, f"Не получилось отправить сообщение для {label} (код {res['status']}).", track=True)
+            tg_send_message(
+                tg_chat_id,
+                f"Не получилось отправить сообщение для {label} (код {res['status']}).",
+                track=True,
+            )
     except Exception as exc:
-        tg_send_message(tg_chat_id, f"Не удалось отправить сообщение для {label}: {exc}", track=True)
+        tg_send_message(
+            tg_chat_id,
+            f"Не удалось отправить сообщение для {label}: {exc}",
+            track=True,
+        )
 
 
 def parse_natural_wa_intent(text: str, chat_id: str) -> dict | None:
@@ -892,31 +1143,58 @@ def parse_natural_wa_intent(text: str, chat_id: str) -> dict | None:
         flags=re.IGNORECASE | re.DOTALL,
     )
     if m_cmd:
-        return {"recipient_query": m_cmd.group(1).strip(), "message": m_cmd.group(2).strip(), "is_group": True}
+        return {
+            "recipient_query": m_cmd.group(1).strip(),
+            "message": m_cmd.group(2).strip(),
+            "is_group": True,
+        }
     if not client:
         return None
-    contacts = list_contacts()[:300]
-    recent_tg = get_archive_context("telegram", chat_id, query_text=cleaned, recent_limit=30, archive_matches=20)
+    contacts = list_contacts()[:400]
+    recent_tg = get_archive_context(
+        "telegram", chat_id, query_text=cleaned, recent_limit=40, archive_matches=30
+    )
     last_wa = get_last_active_wa_chat_id()
-    recent_wa = get_archive_context("whatsapp", last_wa, query_text=cleaned, recent_limit=30, archive_matches=20) if last_wa else []
+    recent_wa = (
+        get_archive_context(
+            "whatsapp", last_wa, query_text=cleaned, recent_limit=40, archive_matches=30
+        )
+        if last_wa
+        else []
+    )
     prompt = (
         "Определи, просит ли пользователь отправить или переслать сообщение в WhatsApp.\n"
         "Понимай живую речь: «перешли жене что скоро буду», «напиши Серафимке что...», «ответь ей...».\n"
         "Опирайся на архив сообщений, если нужно понять контекст.\n"
         "Если это НЕ запрос на отправку в WhatsApp — верни {\"is_wa\": false}.\n"
         "Иначе верни JSON: {\"is_wa\": true, \"recipient_query\": \"...\", \"message\": \"...\", \"is_group\": false}\n\n"
-        f"Контакты и чаты:\n" + ("\n".join(f"- {n}: {c}" for n, c in contacts) or "(нет)") + "\n"
-        f"Архив TG:\n" + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_tg) or "(нет)") + "\n"
-        f"Архив WA:\n" + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_wa) or "(нет)") + "\n"
-        f"Фраза: {cleaned}"
+        "Контакты и чаты:\n"
+        + ("\n".join(f"- {n}: {c}" for n, c in contacts) or "(нет)")
+        + "\n"
+        + "Архив TG:\n"
+        + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_tg) or "(нет)")
+        + "\n"
+        + "Архив WA:\n"
+        + ("\n".join(f"{m['role']}: {m['content']}" for m in recent_wa) or "(нет)")
+        + "\n"
+        + f"Фраза: {cleaned}"
     )
     try:
-        resp = client.models.generate_content(model=TEXT_MODEL_FAST, contents=prompt)
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip(), flags=re.I | re.S).strip()
+        resp = _generate_with_fallback(
+            FAST_FALLBACK_CANDIDATES, contents=prompt
+        )
+        raw = re.sub(
+            r"^```(?:json)?\s*|\s*```$",
+            "",
+            (resp.text or "").strip(),
+            flags=re.I | re.S,
+        ).strip()
         data = json.loads(raw)
         if isinstance(data, dict) and data.get("is_wa") is True:
             return {
-                "recipient_query": str(data.get("recipient_query") or "").strip(),
+                "recipient_query": str(
+                    data.get("recipient_query") or ""
+                ).strip(),
                 "message": str(data.get("message") or "").strip(),
                 "is_group": bool(data.get("is_group")),
             }
@@ -937,15 +1215,27 @@ def extract_image_request(text: str) -> str | None:
 
 def extract_contact_command(text: str) -> tuple[str, str, str] | None:
     cleaned = text.strip()
-    if re.match(r"^(?:обнови контакты|синхронизируй контакты|загрузи контакты|синхронизируй чаты)$", cleaned, flags=re.I):
+    if re.match(
+        r"^(?:обнови контакты|синхронизируй контакты|загрузи контакты|синхронизируй чаты)$",
+        cleaned,
+        flags=re.I,
+    ):
         return ("sync", "", "")
-    if re.match(r"^(?:/contacts|контакты|список контактов)$", cleaned, flags=re.I):
+    if re.match(
+        r"^(?:/contacts|контакты|список контактов)$", cleaned, flags=re.I
+    ):
         return ("list", "", "")
-    if re.match(r"^(?:сколько в архиве|архив|статус архива)$", cleaned, flags=re.I):
+    if re.match(
+        r"^(?:сколько в архиве|архив|статус архива)$", cleaned, flags=re.I
+    ):
         return ("archive_stats", "", "")
-    if re.match(r"^(?:что улучшила|самоулучшения|улучшения)$", cleaned, flags=re.I):
+    if re.match(
+        r"^(?:что улучшила|самоулучшения|улучшения)$", cleaned, flags=re.I
+    ):
         return ("improvements", "", "")
-    m_del = re.match(r"^(?:удали контакт|удалить контакт)\s+(.+)$", cleaned, flags=re.I)
+    m_del = re.match(
+        r"^(?:удали контакт|удалить контакт)\s+(.+)$", cleaned, flags=re.I
+    )
     if m_del:
         return ("delete", m_del.group(1).strip(), "")
     m_save = re.match(
@@ -968,27 +1258,49 @@ def extract_auto_rule_from_owner_text(text: str) -> str | None:
         m = re.match(pat, cleaned, flags=re.IGNORECASE | re.DOTALL)
         if m:
             candidate = m.group(1).strip()
-            if re.match(r"^(?:контакт|картинк|рисун|ватсап|whatsapp|документ|файл|истор|сообщен)", candidate, flags=re.I):
+            if re.match(
+                r"^(?:контакт|картинк|рисун|ватсап|whatsapp|документ|файл|истор|сообщен)",
+                candidate,
+                re.I,
+            ):
                 return None
-            return cleaned if pat.startswith(r"^(?:всегда|никогда|впредь") else candidate
+            return (
+                cleaned
+                if pat.startswith(r"^(?:всегда|никогда|впредь")
+                else candidate
+            )
     return None
 
 
-def generate_reply_text(prompt: str, channel: str, chat_id: str, is_owner: bool, fast: bool = False) -> str:
+def generate_reply_text(
+    prompt: str,
+    channel: str,
+    chat_id: str,
+    is_owner: bool,
+    fast: bool = False,
+) -> str:
     if not client:
         return "Не задан GEMINI_API_KEY."
     save_memory(channel, chat_id, "user", prompt)
-    history = get_archive_context(channel, chat_id, query_text=prompt, recent_limit=60, archive_matches=40)
-    history_text = "\n".join(f"{m['role']}: {m['content']}" for m in history)
-    cross_digest = get_cross_channel_archive_digest(query_text=prompt, limit=25)
+    history = get_archive_context(
+        channel, chat_id, query_text=prompt, recent_limit=80, archive_matches=60
+    )
+    history_text = "\n".join(
+        f"{m['role']}: {m['content']}" for m in history
+    )
+    cross_digest = get_cross_channel_archive_digest(
+        query_text=prompt, limit=40
+    )
     full_prompt = (
         f"Контекст из архива текущего чата:\n{history_text}\n\nНовое сообщение:\n{prompt}"
         if history_text
         else prompt
     )
-    model_name = TEXT_MODEL_FAST if fast else TEXT_MODEL_MAIN
-    resp = client.models.generate_content(
-        model=model_name,
+    candidates = (
+        FAST_FALLBACK_CANDIDATES if fast else TEXT_FALLBACK_CANDIDATES
+    )
+    resp = _generate_with_fallback(
+        candidates,
         contents=full_prompt,
         config=types.GenerateContentConfig(
             system_instruction=build_system_prompt(
@@ -1002,7 +1314,11 @@ def generate_reply_text(prompt: str, channel: str, chat_id: str, is_owner: bool,
     save_memory(channel, chat_id, "assistant", reply)
 
     if not fast and AUTO_SELF_IMPROVE:
-        threading.Thread(target=_run_self_improvement_pass, args=(prompt, reply), daemon=True).start()
+        threading.Thread(
+            target=_run_self_improvement_pass,
+            args=(prompt, reply),
+            daemon=True,
+        ).start()
 
     return reply
 
@@ -1020,29 +1336,47 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
     if pend_rec or pend_msg:
         phone_match = re.search(r"(\+?\d[\d\s()-]{6,18})", stripped)
         if phone_match and not pend_msg:
-            norm_phone = normalize_private_phone_or_chat_id(phone_match.group(1))
+            norm_phone = normalize_private_phone_or_chat_id(
+                phone_match.group(1)
+            )
             if norm_phone:
-                if pend_rec and not re.fullmatch(r"[+\d\s()-@c.us]+", pend_rec):
+                if pend_rec and not re.fullmatch(
+                    r"[+\d\s()-@c.us]+", pend_rec
+                ):
                     upsert_contact(pend_rec, norm_phone)
                 set_pending_wa_send(chat_str, norm_phone, None)
-                label = format_contact_label(norm_phone, explicit_name=pend_rec or "")
-                tg_send_message(chat_id, f"Записала {label}. Что написать?", track=True)
+                label = format_contact_label(
+                    norm_phone, explicit_name=pend_rec or ""
+                )
+                tg_send_message(
+                    chat_id, f"Записала {label}. Что написать?", track=True
+                )
                 return True
         elif phone_match and pend_msg:
-            norm_phone = normalize_private_phone_or_chat_id(phone_match.group(1))
+            norm_phone = normalize_private_phone_or_chat_id(
+                phone_match.group(1)
+            )
             if norm_phone:
-                if pend_rec and not re.fullmatch(r"[+\d\s()-@c.us]+", pend_rec):
+                if pend_rec and not re.fullmatch(
+                    r"[+\d\s()-@c.us]+", pend_rec
+                ):
                     upsert_contact(pend_rec, norm_phone)
                 set_pending_wa_send(chat_str, None, None)
-                _deliver_wa_and_report(chat_id, norm_phone, pend_msg, allow_group=True)
+                _deliver_wa_and_report(
+                    chat_id, norm_phone, pend_msg, allow_group=True
+                )
                 return True
         elif pend_rec and not pend_msg:
             set_pending_wa_send(chat_str, None, None)
-            _deliver_wa_and_report(chat_id, pend_rec, stripped, allow_group=True)
+            _deliver_wa_and_report(
+                chat_id, pend_rec, stripped, allow_group=True
+            )
             return True
         elif pend_msg and not pend_rec:
             set_pending_wa_send(chat_str, None, None)
-            _deliver_wa_and_report(chat_id, stripped, pend_msg, allow_group=True)
+            _deliver_wa_and_report(
+                chat_id, stripped, pend_msg, allow_group=True
+            )
             return True
 
     contact_cmd = extract_contact_command(stripped)
@@ -1050,8 +1384,14 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
         action, c_name, c_target = contact_cmd
         if action == "improvements":
             imps = get_improvements()
-            body = "\n".join(f"• {x}" for x in imps[-20:]) if imps else "Пока нет накопленных самоулучшений."
-            tg_send_message(chat_id, f"Самоулучшения ({len(imps)}):\n{body}", track=True)
+            body = (
+                "\n".join(f"• {x}" for x in imps[-20:])
+                if imps
+                else "Пока нет накопленных самоулучшений."
+            )
+            tg_send_message(
+                chat_id, f"Самоулучшения ({len(imps)}):\n{body}", track=True
+            )
             return True
         if action == "archive_stats":
             total_all = get_total_archive_count()
@@ -1073,19 +1413,32 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             return True
         if action == "list":
             rows = list_contacts()
-            lines = "\n".join(f"• {_humanize_name(n)}" for n, _ in rows[:80]) if rows else "Пока пусто."
+            lines = (
+                "\n".join(f"• {_humanize_name(n)}" for n, _ in rows[:100])
+                if rows
+                else "Пока пусто."
+            )
             tg_send_message(chat_id, f"Контакты и чаты WhatsApp:\n{lines}")
             return True
         if action == "delete":
             removed = delete_contact(c_name)
-            tg_send_message(chat_id, f"Контакт «{_humanize_name(c_name)}» удалён." if removed else f"Контакт «{c_name}» не найден.")
+            tg_send_message(
+                chat_id,
+                f"Контакт «{_humanize_name(c_name)}» удалён."
+                if removed
+                else f"Контакт «{c_name}» не найден.",
+            )
             return True
         if action == "save":
             try:
                 upsert_contact(c_name, c_target)
-                tg_send_message(chat_id, f"Запомнила контакт «{_humanize_name(c_name)}».")
+                tg_send_message(
+                    chat_id, f"Запомнила контакт «{_humanize_name(c_name)}»."
+                )
             except Exception as exc:
-                tg_send_message(chat_id, f"Не удалось сохранить контакт: {exc}")
+                tg_send_message(
+                    chat_id, f"Не удалось сохранить контакт: {exc}"
+                )
             return True
 
     img_topic = extract_image_request(stripped)
@@ -1093,17 +1446,30 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
         img_bytes = generate_image_bytes(img_topic)
         if img_bytes:
             set_pending_image_topic(chat_str, img_topic)
-            tg_send_photo_bytes(chat_id, img_bytes, caption=img_topic, track=True)
+            tg_send_photo_bytes(
+                chat_id, img_bytes, caption=img_topic, track=True
+            )
             save_memory("telegram", chat_str, "user", stripped)
-            save_memory("telegram", chat_str, "assistant", f"[Отправлена картинка: {img_topic}]")
+            save_memory(
+                "telegram", chat_str, "assistant", f"[Отправлена картинка: {img_topic}]"
+            )
         else:
-            tg_send_message(chat_id, "Не получилось сгенерировать картинку, попробуй переформулировать.", track=True)
+            tg_send_message(
+                chat_id,
+                "Не получилось сгенерировать картинку, попробуй переформулировать.",
+                track=True,
+            )
         return True
 
     nat_wa = parse_natural_wa_intent(stripped, chat_str)
     if nat_wa:
         save_memory("telegram", chat_str, "user", stripped)
-        _deliver_wa_and_report(chat_id, nat_wa["recipient_query"], nat_wa["message"], allow_group=True)
+        _deliver_wa_and_report(
+            chat_id,
+            nat_wa["recipient_query"],
+            nat_wa["message"],
+            allow_group=True,
+        )
         return True
 
     auto_rule = extract_auto_rule_from_owner_text(stripped)
@@ -1124,7 +1490,17 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
 
 @app.get("/")
 def index():
-    return jsonify({"status": "ok", "assistant": "Nicole", "engine": TEXT_MODEL_MAIN}), 200
+    return (
+        jsonify(
+            {
+                "status": "ok",
+                "assistant": "Nicole",
+                "engine": TEXT_MODEL_MAIN,
+                "candidates": TEXT_FALLBACK_CANDIDATES,
+            }
+        ),
+        200,
+    )
 
 
 @app.post("/telegram/webhook")
@@ -1142,20 +1518,30 @@ def telegram_webhook():
     if not chat_id:
         return jsonify({"ok": True}), 200
 
-    is_owner = (OWNER_TELEGRAM_ID != 0 and int(user_id) == OWNER_TELEGRAM_ID) or (OWNER_TELEGRAM_ID == 0)
+    is_owner = (OWNER_TELEGRAM_ID != 0 and int(user_id) == OWNER_TELEGRAM_ID) or (
+        OWNER_TELEGRAM_ID == 0
+    )
 
     try:
         voice = message.get("voice") or message.get("audio")
         if voice and voice.get("file_id"):
             audio_bytes = tg_download_file(voice["file_id"])
             mime = voice.get("mime_type") or "audio/ogg"
-            transcript = transcribe_audio_bytes(audio_bytes or b"", mime_type=mime)
+            transcript = transcribe_audio_bytes(
+                audio_bytes or b"", mime_type=mime
+            )
             if not transcript:
-                tg_send_message(chat_id, "Не удалось разобрать голосовое сообщение.", track=True)
+                tg_send_message(
+                    chat_id,
+                    "Не удалось разобрать голосовое сообщение.",
+                    track=True,
+                )
                 return jsonify({"ok": True}), 200
             if is_owner and handle_owner_message(chat_id, transcript):
                 return jsonify({"ok": True}), 200
-            reply = generate_reply_text(transcript, "telegram", str(chat_id), is_owner=is_owner)
+            reply = generate_reply_text(
+                transcript, "telegram", str(chat_id), is_owner=is_owner
+            )
             tg_send_message(chat_id, reply, track=True)
             return jsonify({"ok": True}), 200
 
@@ -1165,8 +1551,18 @@ def telegram_webhook():
             img_bytes = tg_download_file(best_photo.get("file_id", ""))
             caption = (message.get("caption") or "").strip()
             if img_bytes:
-                analysis = analyze_image_bytes(img_bytes, mime_type="image/jpeg", prompt=caption, is_owner=is_owner)
-                save_memory("telegram", str(chat_id), "user", caption or "[Прислана картинка]")
+                analysis = analyze_image_bytes(
+                    img_bytes,
+                    mime_type="image/jpeg",
+                    prompt=caption,
+                    is_owner=is_owner,
+                )
+                save_memory(
+                    "telegram",
+                    str(chat_id),
+                    "user",
+                    caption or "[Прислана картинка]",
+                )
                 save_memory("telegram", str(chat_id), "assistant", analysis)
                 tg_send_message(chat_id, analysis, track=True)
             return jsonify({"ok": True}), 200
@@ -1178,7 +1574,9 @@ def telegram_webhook():
         if is_owner and handle_owner_message(chat_id, text):
             return jsonify({"ok": True}), 200
 
-        reply = generate_reply_text(text, "telegram", str(chat_id), is_owner=is_owner)
+        reply = generate_reply_text(
+            text, "telegram", str(chat_id), is_owner=is_owner
+        )
         tg_send_message(chat_id, reply, track=True)
     except Exception as exc:
         print(f"TG HANDLER ERROR: {exc}", flush=True)
@@ -1198,8 +1596,12 @@ def whatsapp_webhook():
 
     sender_data = payload.get("senderData") or {}
     message_data = payload.get("messageData") or {}
-    chat_id = (sender_data.get("chatId") or sender_data.get("sender") or "").strip()
-    sender_name = (sender_data.get("senderName") or sender_data.get("chatName") or "").strip()
+    chat_id = (
+        sender_data.get("chatId") or sender_data.get("sender") or ""
+    ).strip()
+    sender_name = (
+        sender_data.get("senderName") or sender_data.get("chatName") or ""
+    ).strip()
 
     if sender_name and chat_id:
         try:
@@ -1211,9 +1613,15 @@ def whatsapp_webhook():
     text = ""
 
     if type_message == "textMessage":
-        text = ((message_data.get("textMessageData") or {}).get("textMessage") or "").strip()
+        text = (
+            (message_data.get("textMessageData") or {}).get("textMessage")
+            or ""
+        ).strip()
     elif type_message == "extendedTextMessage":
-        text = ((message_data.get("extendedTextMessageData") or {}).get("text") or "").strip()
+        text = (
+            (message_data.get("extendedTextMessageData") or {}).get("text")
+            or ""
+        ).strip()
     elif type_message in ("audioMessage", "voiceMessage"):
         file_data = message_data.get("fileMessageData") or {}
         dl_url = file_data.get("downloadUrl") or ""
@@ -1233,8 +1641,15 @@ def whatsapp_webhook():
             try:
                 r = requests.get(dl_url, timeout=(10, 30))
                 if r.status_code == 200:
-                    desc = analyze_image_bytes(r.content, mime_type="image/jpeg", prompt=caption, is_owner=True)
-                    text = f"[Картинка в WA{': ' + caption if caption else ''}] {desc}"
+                    desc = analyze_image_bytes(
+                        r.content,
+                        mime_type="image/jpeg",
+                        prompt=caption,
+                        is_owner=True,
+                    )
+                    text = (
+                        f"[Картинка в WA{': ' + caption if caption else ''}] {desc}"
+                    )
             except Exception as exc:
                 print(f"WA IMAGE DL ERROR: {exc}", flush=True)
 
@@ -1244,27 +1659,17 @@ def whatsapp_webhook():
     save_memory("whatsapp", chat_id, "user", text)
     if OWNER_TELEGRAM_ID and FORWARD_ALL_WA_CHATS:
         sender_label = format_contact_label(chat_id, explicit_name=sender_name)
-        tg_send_message(OWNER_TELEGRAM_ID, f"WhatsApp от {sender_label}:\n{text}", track=False)
+        tg_send_message(
+            OWNER_TELEGRAM_ID,
+            f"WhatsApp от {sender_label}:\n{text}",
+            track=False,
+        )
 
     return jsonify({"ok": True}), 200
 
 
 init_db()
 start_background_sync()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
-
-    save_memory("whatsapp", chat_id, "user", text)
-    if OWNER_TELEGRAM_ID:
-        sender_label = format_contact_label(chat_id)
-        tg_send_message(OWNER_TELEGRAM_ID, f"WhatsApp от {sender_label}:\n{text}", track=False)
-
-    return jsonify({"ok": True}), 200
-
-
-init_db()
-start_background_contact_sync()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
