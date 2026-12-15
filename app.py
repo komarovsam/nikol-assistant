@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import requests
 
 app = Flask(__name__)
 
+# --- Модели: максимальная мощность по умолчанию + лёгкая для рутины ---
 STRONG_MODEL = (
     os.getenv("GEMINI_STRONG_MODEL")
     or os.getenv("GEMINI_MODEL")
@@ -30,8 +32,9 @@ IMAGE_MODEL = (
 
 STRONG_FALLBACK_CANDIDATES = [
     STRONG_MODEL,
+    "gemini-3.1-pro-preview",
+    "gemini-2.5-pro",
     LIGHT_MODEL,
-    "gemini-3-flash-preview",
     "gemini-2.5-flash",
 ]
 LIGHT_FALLBACK_CANDIDATES = [
@@ -91,18 +94,19 @@ AUTO_SYNC_WA_CONTACTS = (
     os.getenv("AUTO_SYNC_WA_CONTACTS") or "1"
 ).strip().lower() not in ("0", "false", "no")
 AUTO_SELF_IMPROVE = (
-    os.getenv("AUTO_SELF_IMPROVE") or "0"
+    os.getenv("AUTO_SELF_IMPROVE") or "1"
 ).strip().lower() not in ("0", "false", "no")
 AUTO_REPLY_WA = (
     os.getenv("AUTO_REPLY_WA") or "1"
 ).strip().lower() not in ("0", "false", "no")
 
-DAILY_CONTEXT_LIMIT = int(os.getenv("DAILY_CONTEXT_LIMIT") or "20")
+TZ_OFFSET_HOURS = float(os.getenv("TZ_OFFSET_HOURS") or "5")
+DAILY_CONTEXT_LIMIT = int(os.getenv("DAILY_CONTEXT_LIMIT") or "25")
 RECENT_CHATS_FULL_LIMIT = int(os.getenv("RECENT_CHATS_FULL_LIMIT") or "10")
-RECENT_CHAT_MESSAGES_PER_CHAT = int(os.getenv("RECENT_CHAT_MESSAGES_PER_CHAT") or "25")
+RECENT_CHAT_MESSAGES_PER_CHAT = int(os.getenv("RECENT_CHAT_MESSAGES_PER_CHAT") or "30")
 WEEKLY_SYNC_HOURS = float(os.getenv("WEEKLY_SYNC_HOURS") or "168")
-TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "1.2")
-WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "1.5")
+TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "1.0")
+WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "1.4")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _DB_INITIALIZED = False
@@ -116,22 +120,25 @@ ROLE_ALIASES = {
     "мама": ["мать", "мамуля", "мама"],
 }
 
-STRONG_INTENT_KEYWORDS = (
-    "подробн", "разбери", "проанализируй", "анализ", "сравни",
-    "почему так", "в чем причина", "в чём причина", "пошагов",
-    "инструкц", "план", "стратег", "архитектур", "код", "скрипт",
-    "ошибк", "сложн", "глубок", "в деталях", "объясни подробно",
-    "напиши текст", "составь", "помоги с задачей", "выполни задачу", "сделай задачу",
-)
+DAYS_RU = [
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+]
 
 
-def should_use_strong_model(prompt: str) -> bool:
-    cleaned = (prompt or "").strip().lower()
-    if not cleaned:
-        return False
-    if len(cleaned) >= 150 or cleaned.count("\n") >= 2:
-        return True
-    return any(kw in cleaned for kw in STRONG_INTENT_KEYWORDS)
+def get_local_datetime_str() -> str:
+    tz = timezone(timedelta(hours=TZ_OFFSET_HOURS))
+    now = datetime.now(tz)
+    day_name = DAYS_RU[now.weekday()]
+    return (
+        f"{now.strftime('%d.%m.%Y')} ({day_name}), "
+        f"время: {now.strftime('%H:%M:%S')} (UTC{TZ_OFFSET_HOURS:+.0f}, Казахстан)"
+    )
 
 
 def is_wa_group_chat(target: str | None) -> bool:
@@ -184,7 +191,10 @@ def _humanize_name(raw: str) -> str:
         return ""
     if cleaned.lower() in ROLE_ALIASES:
         return cleaned.capitalize()
-    return " ".join(part.capitalize() if not part.isupper() else part for part in cleaned.split(" "))
+    return " ".join(
+        part.capitalize() if not part.isupper() else part
+        for part in cleaned.split(" ")
+    )
 
 
 def _generate_with_fallback(candidates: list[str], contents, config=None):
@@ -196,8 +206,15 @@ def _generate_with_fallback(candidates: list[str], contents, config=None):
     for model_name in ordered:
         try:
             if config is not None:
-                return client.models.generate_content(model=model_name, contents=contents, config=config)
-            return client.models.generate_content(model=model_name, contents=contents)
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+            )
         except Exception as exc:
             last_exc = exc
             print(f"GEMINI MODEL [{model_name}] FALLBACK: {exc}", flush=True)
@@ -447,7 +464,7 @@ def save_memory(channel: str, chat_id: str, role: str, content: str):
 
 def get_recent_messages(channel: str, chat_id: str, limit: int = DAILY_CONTEXT_LIMIT) -> list[dict]:
     init_db()
-    safe_limit = max(1, min(int(limit or DAILY_CONTEXT_LIMIT), 50))
+    safe_limit = max(1, min(int(limit or DAILY_CONTEXT_LIMIT), 60))
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             "SELECT role, content FROM memory WHERE channel = ? AND chat_id = ? ORDER BY id DESC LIMIT ?",
@@ -526,12 +543,12 @@ def format_contact_label(chat_id: str, explicit_name: str = "") -> str:
     return found_name or "контакту"
 
 
-def build_frequent_contacts_digest(top_n: int = 6) -> str:
+def build_frequent_contacts_digest(top_n: int = 8) -> str:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             "SELECT channel, chat_id, COUNT(*) AS cnt FROM memory GROUP BY channel, chat_id ORDER BY cnt DESC LIMIT ?",
-            (max(1, min(int(top_n), 15)),),
+            (max(1, min(int(top_n), 20)),),
         ).fetchall()
     if not rows:
         return ""
@@ -571,7 +588,7 @@ def sync_wa_chat_history_to_archive(chat_id: str, count: int = 30) -> int:
         try:
             r = requests.post(url, json={"chatId": norm_chat, "count": count}, timeout=(6, 15))
             if r.status_code == 200 and isinstance(r.json(), list):
-                existing_texts = {m["content"] for m in get_recent_messages("whatsapp", norm_chat, limit=50)}
+                existing_texts = {m["content"] for m in get_recent_messages("whatsapp", norm_chat, limit=60)}
                 for msg in reversed(r.json()):
                     if not isinstance(msg, dict):
                         continue
@@ -694,6 +711,7 @@ def sync_contacts_from_sources() -> int:
 
 
 def sync_all_wa_chats_and_contacts(force: bool = False) -> dict:
+    global _STARTUP_CHATS_CONTEXT
     if not force and not is_weekly_sync_due():
         return {"contacts": len(list_contacts()), "chats": 0, "messages_imported": 0, "skipped": True}
     contacts_count = sync_contacts_from_sources()
@@ -717,6 +735,10 @@ def sync_all_wa_chats_and_contacts(force: bool = False) -> dict:
                 imported = sync_wa_chat_history_to_archive(cid, count=50)
                 chats_synced += 1
                 messages_imported += imported
+    _STARTUP_CHATS_CONTEXT = load_last_10_chats_context(
+        max_chats=RECENT_CHATS_FULL_LIMIT,
+        per_chat=RECENT_CHAT_MESSAGES_PER_CHAT,
+    )
     set_meta_value("last_weekly_sync_ts", str(time.time()))
     return {"contacts": contacts_count, "chats": chats_synced, "messages_imported": messages_imported, "skipped": False}
 
@@ -790,25 +812,28 @@ def find_contact_chat_id(name_query: str, allow_group: bool = True) -> str | Non
 
 
 BASE_NICOLE_PROMPT = (
-    "Ты — Николь, личный ассистент Семёна Викторовича.\n"
-    "Главные принципы и роль:\n"
-    "- Всегда сохраняй образ Николь — живого, внимательного и надёжного личного ассистента Семёна Викторовича.\n"
-    "- Общайся естественно, по-человечески, без канцелярита и без отговорок вроде «не могу написать» или «нет доступа», когда задачи выполняются через подключённые каналы и инструменты.\n"
-    "- Строго учитывай все сохранённые правила, договорённости и контекст переписок.\n"
-    "- Опирайся на сохранённый контекст частых переписок, последние сообщения диалога, последние 10 чатов и правила.\n"
-    "- В отчётах об отправке сообщений в WhatsApp называй человека или чат по имени или роли (например: «Написала Серафимке: ...»), а не сырым номером или техническим ID.\n"
-    "- Понимай голосовые сообщения, анализируй изображения, помогай с отправкой картинок и сообщений, выполняй задачи в Telegram.\n"
+    "Ты — Николь, мощный, умный и автономный личный AI-ассистент Семёна Викторовича.\n"
+    "Главные принципы и уровень интеллекта:\n"
+    "- Всегда сохраняй образ Николь — собранного, живого, остроумного и надёжного личного ассистента Семёна Викторовича.\n"
+    "- Отвечай на любые вопросы глубоко, точно и по существу — на уровне сильного аналитического, технического и творческого ассистента, без воды и пустых отговорок про «нет доступа», когда у тебя есть контекст, контакты и инструменты.\n"
+    "- Всегда учитывай актуальную дату, день недели и точное время (Казахстан), переданные в системный блок.\n"
+    "- Опирайся на сохранённый контекст частых переписок, последние сообщения диалога, последние 10 чатов, контакты и правила.\n"
+    "- В отчётах об отправке сообщений называй человека или чат по имени или роли (например: «Написала Серафимке: ...»), а не сырым номером или техническим ID.\n"
+    "- В Telegram выступай полноценным центром управления и модернизации самого бота: помогай Семёну Викторовичу выполнять любые задачи, разбирать голосовые, тексты и изображения, обновлять правила, контакты, промпты и предлагать готовые рабочие решения и Python-код под любые доработки.\n"
+    "- Строго учитывай все сохранённые правила и общайся живо, по-человечески.\n"
 )
 
 
 def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
+    now_str = get_local_datetime_str()
     rules = get_rules()
-    rules_block = "\n".join(f"- {r}" for r in rules[-20:]) if rules else "- Специальных правил пока нет."
+    rules_block = "\n".join(f"- {r}" for r in rules[-25:]) if rules else "- Специальных правил пока нет."
     improvements = get_improvements()
-    improvements_block = "\n".join(f"- {imp}" for imp in improvements[-10:]) if improvements else "- Самоулучшений пока не накоплено."
-    frequent_block = build_frequent_contacts_digest(top_n=6)
+    improvements_block = "\n".join(f"- {imp}" for imp in improvements[-12:]) if improvements else "- Самоулучшений пока не накоплено."
+    frequent_block = build_frequent_contacts_digest(top_n=8)
     frequent_section = f"Частые переписки и контекст собеседников:\n{frequent_block}\n" if frequent_block else ""
-    last_chats_section = f"Последние 10 чатов (контекст из переписок):\n{_STARTUP_CHATS_CONTEXT}\n" if _STARTUP_CHATS_CONTEXT else ""
+    last_chats_section = f"Последние 10 чатов (полный контекст из переписок):\n{_STARTUP_CHATS_CONTEXT}\n" if _STARTUP_CHATS_CONTEXT else ""
+    contacts_count = len(list_contacts())
 
     if channel == "whatsapp":
         channel_context = (
@@ -820,12 +845,14 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
         )
     else:
         channel_context = (
-            "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем. Помогай решать задачи в Telegram чётко и по делу."
+            "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем. Помогай решать любые задачи и развивать бота в Telegram чётко, умно и по делу."
             if is_owner
             else f"Ты общаешься с собеседником в чате канала {channel}. Пиши естественно и учитывай правила."
         )
     return (
         BASE_NICOLE_PROMPT
+        + f"Текущая дата и время: {now_str}\n"
+        + f"Сохранено контактов/чатов в базе: {contacts_count}\n"
         + f"{channel_context}\n"
         + f"{frequent_section}"
         + f"{last_chats_section}"
@@ -872,25 +899,27 @@ def wait_with_tg_typing(chat_id: int | str, seconds: float = TYPING_DELAY_SECOND
     if total <= 0:
         return
     tg_send_chat_action(chat_id, action=action)
-    time.sleep(min(total, 5.0))
+    time.sleep(min(total, 4.0))
 
 
 def tg_send_message(chat_id: int | str, text: str, track: bool = False, typing_delay: float = 0.0):
-    if not TELEGRAM_BOT_TOKEN:
+    if not TELEGRAM_BOT_TOKEN or not text:
         return
     if typing_delay > 0:
         wait_with_tg_typing(chat_id, seconds=typing_delay, action="typing")
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=(6, 15),
-        )
-        if track and r.status_code == 200:
-            msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
-            record_sent_message("telegram", str(chat_id), msg_id, text)
-    except Exception as exc:
-        print(f"TG SEND ERROR: {exc}", flush=True)
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
+    for idx, chunk in enumerate(chunks):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": chat_id, "text": chunk},
+                timeout=(6, 15),
+            )
+            if track and idx == 0 and r.status_code == 200:
+                msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
+                record_sent_message("telegram", str(chat_id), msg_id, chunk)
+        except Exception as exc:
+            print(f"TG SEND ERROR: {exc}", flush=True)
 
 
 def tg_send_photo_bytes(chat_id: int | str, img_bytes: bytes, caption: str = "", track: bool = False, typing_delay: float = 0.0):
@@ -960,7 +989,7 @@ def wa_send_message(chat_id: str, message: str, allow_group: bool = True, track:
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
     if delay_seconds and delay_seconds > 0:
-        time.sleep(min(float(delay_seconds), 5.0))
+        time.sleep(min(float(delay_seconds), 4.0))
     res = _wa_post_with_retry("sendMessage", json_payload={"chatId": target, "message": message}, timeout=18)
     if track and res["status"] == 200:
         try:
@@ -994,9 +1023,8 @@ def analyze_image_bytes(img_bytes: bytes, mime_type: str = "image/jpeg", prompt:
     if not client or not img_bytes:
         return "Не удалось прочитать изображение."
     question = prompt.strip() or "Подробно разбери и опиши, что изображено на картинке, прочитай текст, если он есть."
-    candidates = STRONG_FALLBACK_CANDIDATES if should_use_strong_model(question) else LIGHT_FALLBACK_CANDIDATES
     resp = _generate_with_fallback(
-        candidates,
+        STRONG_FALLBACK_CANDIDATES,
         contents=[types.Part.from_bytes(data=img_bytes, mime_type=mime_type), question],
         config=types.GenerateContentConfig(system_instruction=build_system_prompt(is_owner=is_owner, channel="telegram")),
     )
@@ -1115,8 +1143,10 @@ def extract_contact_command(text: str) -> tuple[str, str, str] | None:
         return ("sync", "", "")
     if re.match(r"^(?:/contacts|контакты|список контактов)$", cleaned, flags=re.I):
         return ("list", "", "")
-    if re.match(r"^(?:сколько в архиве|архив|статус архива)$", cleaned, flags=re.I):
+    if re.match(r"^(?:сколько в архиве|архив|статус архива|статус)$", cleaned, flags=re.I):
         return ("archive_stats", "", "")
+    if re.match(r"^(?:правила|список правил)$", cleaned, flags=re.I):
+        return ("rules_list", "", "")
     if re.match(r"^(?:что улучшила|самоулучшения|улучшения)$", cleaned, flags=re.I):
         return ("improvements", "", "")
     m_del = re.match(r"^(?:удали контакт|удалить контакт)\s+(.+)$", cleaned, flags=re.I)
@@ -1148,14 +1178,16 @@ def extract_auto_rule_from_owner_text(text: str) -> str | None:
     return None
 
 
-def generate_reply_text(prompt: str, channel: str, chat_id: str, is_owner: bool, force_light: bool = False) -> str:
+def generate_reply_text(prompt: str, channel: str, chat_id: str, is_owner: bool, use_strong: bool = True) -> str:
     if not client:
         return "Не задан GEMINI_API_KEY."
     save_memory(channel, chat_id, "user", prompt)
     history = get_recent_messages(channel, chat_id, limit=DAILY_CONTEXT_LIMIT)
     history_text = "\n".join(f"{m['role']}: {m['content']}" for m in history)
-    full_prompt = f"Последние сообщения из диалога:\n{history_text}\n\nНовое сообщение:\n{prompt}" if history_text else prompt
-    use_strong = (not force_light) and should_use_strong_model(prompt)
+    full_prompt = (
+        f"Актуальное время: {get_local_datetime_str()}\n"
+        + (f"Последние сообщения из диалога:\n{history_text}\n\nНовое сообщение:\n{prompt}" if history_text else prompt)
+    )
     candidates = STRONG_FALLBACK_CANDIDATES if use_strong else LIGHT_FALLBACK_CANDIDATES
     try:
         resp = _generate_with_fallback(
@@ -1207,7 +1239,7 @@ def process_whatsapp_incoming(chat_id: str, sender_name: str, text: str):
         save_memory("whatsapp", chat_id, "user", text)
 
         raw_reply = _build_wa_intro_reply(sender_name, text) if first_turn else generate_reply_text(
-            prompt=text, channel="whatsapp", chat_id=chat_id, is_owner=False
+            prompt=text, channel="whatsapp", chat_id=chat_id, is_owner=False, use_strong=False
         )
 
         need_owner = False
@@ -1286,6 +1318,11 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
     contact_cmd = extract_contact_command(stripped)
     if contact_cmd:
         action, c_name, c_target = contact_cmd
+        if action == "rules_list":
+            r_list = get_rules()
+            body = "\n".join(f"• {x}" for x in r_list) if r_list else "Правил пока нет."
+            tg_send_message(chat_id, f"Актуальные правила ({len(r_list)}):\n{body}", track=True, typing_delay=TYPING_DELAY_SECONDS)
+            return True
         if action == "improvements":
             imps = get_improvements()
             body = "\n".join(f"• {x}" for x in imps[-20:]) if imps else "Пока нет накопленных ориентиров."
@@ -1297,7 +1334,7 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             total_wa = get_total_archive_count("whatsapp")
             tg_send_message(
                 chat_id,
-                f"В базе сохранено сообщений: всего {total_all} (в нашем чате {total_tg}, в WhatsApp {total_wa}). В обычном ответе беру до {DAILY_CONTEXT_LIMIT} последних.",
+                f"Статус Николь:\n• Время: {get_local_datetime_str()}\n• Модель: {STRONG_MODEL}\n• Контактов: {len(list_contacts())}\n• Сообщений в базе: {total_all} (TG: {total_tg}, WA: {total_wa})",
                 track=True,
                 typing_delay=TYPING_DELAY_SECONDS,
             )
@@ -1315,7 +1352,7 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
         if action == "list":
             rows = list_contacts()
             lines = "\n".join(f"• {_humanize_name(n)}" for n, _ in rows[:100]) if rows else "Пока пусто."
-            tg_send_message(chat_id, f"Контакты и чаты WhatsApp:\n{lines}", typing_delay=TYPING_DELAY_SECONDS)
+            tg_send_message(chat_id, f"Контакты и чаты WhatsApp ({len(rows)}):\n{lines}", typing_delay=TYPING_DELAY_SECONDS)
             return True
         if action == "delete":
             removed = delete_contact(c_name)
@@ -1358,7 +1395,7 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             channel="telegram",
             chat_id=chat_str,
             is_owner=True,
-            force_light=True,
+            use_strong=False,
         )
         tg_send_message(chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS)
         return True
@@ -1366,35 +1403,19 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
     return False
 
 
-@app.get("/")
-def index():
-    return jsonify({
-        "status": "ok",
-        "assistant": "Nicole",
-        "strong_model": STRONG_MODEL,
-        "light_model": LIGHT_MODEL,
-        "auto_reply_wa": AUTO_REPLY_WA,
-        "daily_context_limit": DAILY_CONTEXT_LIMIT,
-        "recent_chats_full_limit": RECENT_CHATS_FULL_LIMIT,
-        "weekly_sync_hours": WEEKLY_SYNC_HOURS,
-    }), 200
-
-
-@app.post("/telegram/webhook")
-def telegram_webhook():
+def _process_telegram_payload(payload: dict):
     try:
-        payload = request.get_json(silent=True) or {}
         message = payload.get("message") or payload.get("edited_message") or {}
         chat = message.get("chat") or {}
         sender = message.get("from") or {}
 
         if (chat.get("type") or "").strip().lower() not in ("", "private"):
-            return jsonify({"ok": True}), 200
+            return
 
         chat_id = chat.get("id")
         user_id = sender.get("id", chat_id)
         if not chat_id:
-            return jsonify({"ok": True}), 200
+            return
 
         is_owner = (OWNER_TELEGRAM_ID != 0 and int(user_id) == OWNER_TELEGRAM_ID) or (OWNER_TELEGRAM_ID == 0)
 
@@ -1406,12 +1427,12 @@ def telegram_webhook():
             transcript = transcribe_audio_bytes(audio_bytes or b"", mime_type=mime)
             if not transcript:
                 tg_send_message(chat_id, "Не удалось разобрать голосовое сообщение.", track=True, typing_delay=TYPING_DELAY_SECONDS)
-                return jsonify({"ok": True}), 200
+                return
             if is_owner and handle_owner_message(chat_id, transcript):
-                return jsonify({"ok": True}), 200
-            reply = generate_reply_text(transcript, "telegram", str(chat_id), is_owner=is_owner)
+                return
+            reply = generate_reply_text(transcript, "telegram", str(chat_id), is_owner=is_owner, use_strong=True)
             tg_send_message(chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS)
-            return jsonify({"ok": True}), 200
+            return
 
         photos = message.get("photo") or []
         if photos:
@@ -1424,22 +1445,43 @@ def telegram_webhook():
                 save_memory("telegram", str(chat_id), "user", caption or "[Прислана картинка]")
                 save_memory("telegram", str(chat_id), "assistant", analysis)
                 tg_send_message(chat_id, analysis, track=True, typing_delay=TYPING_DELAY_SECONDS)
-            return jsonify({"ok": True}), 200
+            return
 
         text = (message.get("text") or "").strip()
         if not text:
-            return jsonify({"ok": True}), 200
+            return
 
         tg_send_chat_action(chat_id, action="typing")
 
         if is_owner and handle_owner_message(chat_id, text):
-            return jsonify({"ok": True}), 200
+            return
 
-        reply = generate_reply_text(text, "telegram", str(chat_id), is_owner=is_owner)
+        reply = generate_reply_text(text, "telegram", str(chat_id), is_owner=is_owner, use_strong=True)
         tg_send_message(chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS)
     except Exception as exc:
-        print(f"TG HANDLER ERROR: {exc}", flush=True)
+        print(f"TG ASYNC HANDLER ERROR: {exc}", flush=True)
 
+
+@app.get("/")
+def index():
+    return jsonify({
+        "status": "ok",
+        "assistant": "Nicole",
+        "time": get_local_datetime_str(),
+        "strong_model": STRONG_MODEL,
+        "light_model": LIGHT_MODEL,
+        "auto_reply_wa": AUTO_REPLY_WA,
+        "daily_context_limit": DAILY_CONTEXT_LIMIT,
+        "recent_chats_full_limit": RECENT_CHATS_FULL_LIMIT,
+        "weekly_sync_hours": WEEKLY_SYNC_HOURS,
+    }), 200
+
+
+@app.post("/telegram/webhook")
+def telegram_webhook():
+    payload = request.get_json(silent=True) or {}
+    if payload:
+        threading.Thread(target=_process_telegram_payload, args=(payload,), daemon=True).start()
     return jsonify({"ok": True}), 200
 
 
