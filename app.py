@@ -1,4 +1,3 @@
-
 import os
 import sqlite3
 import threading
@@ -15,6 +14,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_ALLOWED_USER_ID = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").strip()
 GREEN_API_ID_INSTANCE = os.environ.get("GREEN_API_ID_INSTANCE", "").strip()
 GREEN_API_TOKEN_INSTANCE = os.environ.get("GREEN_API_TOKEN_INSTANCE", "").strip()
+GREEN_API_URL = os.environ.get("GREEN_API_URL", "https://7201.api.green-api.com").strip()
 DB_PATH = os.environ.get("DB_PATH", "./nikol.db").strip()
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -100,14 +100,25 @@ def send_whatsapp_message(phone_or_chat: str, text: str):
     if not GREEN_API_ID_INSTANCE or not GREEN_API_TOKEN_INSTANCE:
         return "GREEN API не настроен."
     chat_id = phone_or_chat if "@" in phone_or_chat else f"{phone_or_chat}@c.us"
+    base_url = GREEN_API_URL.rstrip("/") or "https://api.green-api.com"
     url = (
-        f"https://api.green-api.com/waInstance{GREEN_API_ID_INSTANCE}"
+        f"{base_url}/waInstance{GREEN_API_ID_INSTANCE}"
         f"/sendMessage/{GREEN_API_TOKEN_INSTANCE}"
     )
     resp = requests.post(url, json={"chatId": chat_id, "message": text}, timeout=15)
     if resp.ok:
         return f"Отправлено в WhatsApp ({chat_id})."
     return f"Ошибка отправки в WhatsApp: {resp.status_code} {resp.text}"
+
+
+def extract_whatsapp_text(payload: dict) -> str:
+    msg_data = payload.get("messageData") or {}
+    msg_type = msg_data.get("typeMessage")
+    if msg_type == "textMessage":
+        return ((msg_data.get("textMessageData") or {}).get("textMessage") or "").strip()
+    if msg_type == "extendedTextMessage":
+        return ((msg_data.get("extendedTextMessageData") or {}).get("text") or "").strip()
+    return ""
 
 
 def process_telegram_update(payload: dict):
@@ -139,6 +150,24 @@ def process_telegram_update(payload: dict):
     send_telegram_message(chat_id, reply)
 
 
+def process_whatsapp_update(payload: dict):
+    try:
+        if payload.get("typeWebhook") != "incomingMessageReceived":
+            return
+        sender_data = payload.get("senderData") or {}
+        chat_id = str(sender_data.get("chatId") or "").strip()
+        text = extract_whatsapp_text(payload)
+        if not chat_id or not text:
+            return
+
+        save_message("whatsapp", chat_id, "user", text)
+        reply = ask_gemini("whatsapp", chat_id, text)
+        save_message("whatsapp", chat_id, "assistant", reply)
+        send_whatsapp_message(chat_id, reply)
+    except Exception as exc:
+        print(f"WhatsApp webhook error: {exc}", flush=True)
+
+
 @app.get("/")
 @app.get("/health")
 def health():
@@ -155,6 +184,8 @@ def telegram_webhook():
 @app.post("/whatsapp/webhook")
 def whatsapp_webhook():
     payload = request.get_json(silent=True) or {}
+    if payload:
+        threading.Thread(target=process_whatsapp_update, args=(payload,), daemon=True).start()
     return jsonify({"ok": True, "received": bool(payload)})
 
 
