@@ -421,6 +421,8 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
 
     additions = (
         f"{user_context}\n"
+        "- Ты понимаешь голосовые сообщения Семёна Викторовича в Telegram.\n"
+        "- Когда в WhatsApp присылают голосовые сообщения, ты умеешь их расшифровывать и отвечать на них письменно.\n"
         "- В групповые чаты сама не пиши и не отвечай; в группу пиши только по явной просьбе Семёна Викторовича.\n"
         "- По просьбе Семёна Викторовича можешь удалять свои отправленные сообщения в Telegram и WhatsApp.\n"
         "Актуальные правила:\n"
@@ -429,6 +431,37 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
         f"{contacts_block}\n"
     )
     return BASE_NICOLE_PROMPT + additions
+
+
+def transcribe_audio_bytes(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+    clean_mime = (mime_type or "audio/ogg").split(";", 1)[0].strip()
+    resp = client.models.generate_content(
+        model=TEXT_MODEL_FAST,
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
+            "Расшифруй это голосовое сообщение максимально точно на языке речи. Верни только расшифрованный текст без пояснений.",
+        ],
+    )
+    return (resp.text or "").strip()
+
+
+def tg_download_file_bytes(file_id: str) -> bytes:
+    info_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile"
+    r_info = requests.get(info_url, params={"file_id": file_id}, timeout=(8, 20))
+    r_info.raise_for_status()
+    file_path = ((r_info.json() or {}).get("result") or {}).get("file_path")
+    if not file_path:
+        raise RuntimeError("Telegram не вернул file_path для голосового сообщения")
+    dl_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    r_file = requests.get(dl_url, timeout=(10, 40))
+    r_file.raise_for_status()
+    return r_file.content
+
+
+def wa_download_media_bytes(download_url: str) -> bytes:
+    r = requests.get(download_url, timeout=(10, 40))
+    r.raise_for_status()
+    return r.content
 
 
 def extract_contact_command(text: str) -> tuple[str, str, str] | None:
@@ -455,9 +488,6 @@ def extract_contact_command(text: str) -> tuple[str, str, str] | None:
 
 
 def extract_delete_own_message_request(text: str) -> tuple[str, str | None] | None:
-    """
-    Возвращает ('whatsapp', target_or_None) или ('telegram', None) или None.
-    """
     cleaned = text.strip()
     m_wa = re.match(
         r"^(?:удали|удали своё|удали свое|отзови)\s+(?:последнее\s+)?сообщение(?:\s+в\s+(?:ватсапе|whatsapp))?(?:\s+(?:у\s+|для\s+|кому\s+)?(.+))?$",
@@ -755,7 +785,6 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
         tg_send_message(chat_id, "Все правила сброшены, Семён Викторович.")
         return True
 
-    # 1. Удаление последнего отправленного сообщения в Telegram или WhatsApp
     del_cmd = extract_delete_own_message_request(stripped)
     if del_cmd:
         target_channel, raw_target = del_cmd
@@ -788,7 +817,6 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 tg_send_message(chat_id, f"Не удалось удалить сообщение в WhatsApp ({w_chat_id}).")
             return True
 
-    # 2. Контакты
     contact_cmd = extract_contact_command(stripped)
     if contact_cmd:
         action, c_name, c_target = contact_cmd
@@ -819,7 +847,6 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 tg_send_message(chat_id, f"Не удалось сохранить контакт: {exc}")
             return True
 
-    # 3. Генерация картинки
     img_prompt = detect_image_request(chat_str, stripped)
     if img_prompt:
         tg_send_message(chat_id, "Создаю...")
@@ -833,7 +860,6 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             tg_send_message(chat_id, f"Не удалось создать изображение: {exc}")
         return True
 
-    # 4. Отправка в WhatsApp (в группу — только при явном указании «в группу ...»)
     wa_group_match = re.match(
         r"^(?:напиши в группу|отправь в группу)(?:\s+в\s+(?:ватсап|whatsapp))?\s+(.+?)\s*[:\-]\s*(.+)$",
         stripped,
@@ -891,7 +917,6 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             tg_send_message(chat_id, f"Не удалось отправить в WhatsApp ({resolved_target}): {exc}")
         return True
 
-    # 5. Автоматическое обучение/правка поведения без /rules
     auto_rule = extract_auto_rule_from_owner_text(stripped)
     if auto_rule:
         add_rule(auto_rule)
@@ -931,7 +956,11 @@ def telegram_webhook():
     user_id = sender.get("id", chat_id)
     text = (message.get("text") or "").strip()
 
-    if not chat_id or not text:
+    voice_obj = message.get("voice") or message.get("audio") or {}
+    voice_file_id = voice_obj.get("file_id")
+    voice_mime = voice_obj.get("mime_type") or "audio/ogg"
+
+    if not chat_id or (not text and not voice_file_id):
         return jsonify({"ok": True}), 200
 
     is_owner = (OWNER_TELEGRAM_ID != 0 and int(user_id) == OWNER_TELEGRAM_ID) or (
@@ -939,6 +968,15 @@ def telegram_webhook():
     )
 
     try:
+        if not text and voice_file_id:
+            audio_bytes = tg_download_file_bytes(voice_file_id)
+            transcript = transcribe_audio_bytes(audio_bytes, mime_type=voice_mime)
+            print(f"TG VOICE TRANSCRIPT: {transcript!r}", flush=True)
+            if not transcript:
+                tg_send_message(chat_id, "Не удалось разобрать голосовое сообщение, повторите, пожалуйста.")
+                return jsonify({"ok": True}), 200
+            text = transcript
+
         if is_owner and handle_owner_message(chat_id, text):
             return jsonify({"ok": True}), 200
 
@@ -969,7 +1007,6 @@ def whatsapp_webhook():
     message_data = payload.get("messageData") or {}
     chat_id = (sender_data.get("chatId") or sender_data.get("sender") or "").strip()
 
-    # В группы не отвечаем автоматически
     if (
         is_wa_group_chat(chat_id)
         or is_wa_group_chat(sender_data.get("sender"))
@@ -980,25 +1017,46 @@ def whatsapp_webhook():
         return jsonify({"ok": True}), 200
 
     type_message = message_data.get("typeMessage")
+    chat_str = str(chat_id)
 
     text = ""
+    audio_url = ""
+    audio_mime = "audio/ogg"
+
     if type_message == "textMessage":
         text = ((message_data.get("textMessageData") or {}).get("textMessage") or "").strip()
     elif type_message == "extendedTextMessage":
         text = ((message_data.get("extendedTextMessageData") or {}).get("text") or "").strip()
-    elif type_message in ("audioMessage", "voiceMessage"):
-        text = "[Пользователь отправил голосовое сообщение]"
+    elif type_message in ("audioMessage", "voiceMessage", "pttMessage"):
+        media_data = (
+            message_data.get("fileMessageData")
+            or message_data.get("audioMessageData")
+            or message_data.get("voiceMessageData")
+            or {}
+        )
+        audio_url = (media_data.get("downloadUrl") or media_data.get("urlFile") or "").strip()
+        audio_mime = (media_data.get("mimeType") or "audio/ogg").strip()
+        if not audio_url:
+            text = "[Пользователь отправил голосовое сообщение]"
     elif type_message == "imageMessage":
         caption = ((message_data.get("imageMessageData") or {}).get("caption") or "").strip()
         text = f"[Пользователь отправил изображение{': ' + caption if caption else ''}]"
 
-    if not chat_id or not text:
+    if not chat_str or (not text and not audio_url):
         return jsonify({"ok": True}), 200
 
-    chat_str = str(chat_id)
-    print(f"WA PARSED chat_id='{chat_str}' text='{text}'", flush=True)
-
     try:
+        if audio_url:
+            audio_bytes = wa_download_media_bytes(audio_url)
+            transcript = transcribe_audio_bytes(audio_bytes, mime_type=audio_mime)
+            print(f"WA VOICE TRANSCRIPT: {transcript!r}", flush=True)
+            if not transcript:
+                wa_send_message(chat_str, "Не удалось разобрать голосовое сообщение, напишите текстом, пожалуйста.", allow_group=False, track=True)
+                return jsonify({"ok": True}), 200
+            text = transcript
+
+        print(f"WA PARSED chat_id='{chat_str}' text='{text}'", flush=True)
+
         img_prompt = detect_image_request(chat_str, text)
         if img_prompt:
             wa_send_message(chat_str, "Создаю...", allow_group=False, track=False)
