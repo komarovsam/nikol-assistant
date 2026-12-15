@@ -97,6 +97,9 @@ FORWARD_ALL_WA_CHATS = (
     os.getenv("FORWARD_ALL_WA_CHATS") or "1"
 ).strip().lower() not in ("0", "false", "no")
 
+TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "2.5")
+WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "2.0")
+
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _DB_INITIALIZED = False
 
@@ -880,9 +883,46 @@ def _run_self_improvement_pass(user_prompt: str, assistant_reply: str):
         print(f"SELF IMPROVE ERROR: {exc}", flush=True)
 
 
-def tg_send_message(chat_id: int | str, text: str, track: bool = False):
+def tg_send_chat_action(chat_id: int | str, action: str = "typing"):
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendChatAction",
+            json={"chat_id": chat_id, "action": action},
+            timeout=(4, 10),
+        )
+    except Exception as exc:
+        print(f"TG CHAT ACTION ERROR: {exc}", flush=True)
+
+
+def wait_with_tg_typing(
+    chat_id: int | str,
+    seconds: float = TYPING_DELAY_SECONDS,
+    action: str = "typing",
+):
+    total = max(0.0, float(seconds or 0.0))
+    if total <= 0:
+        return
+    elapsed = 0.0
+    step = 4.0
+    while elapsed < total:
+        tg_send_chat_action(chat_id, action=action)
+        chunk = min(step, total - elapsed)
+        time.sleep(chunk)
+        elapsed += chunk
+
+
+def tg_send_message(
+    chat_id: int | str,
+    text: str,
+    track: bool = False,
+    typing_delay: float = 0.0,
+):
     if not TELEGRAM_BOT_TOKEN:
         return
+    if typing_delay > 0:
+        wait_with_tg_typing(chat_id, seconds=typing_delay, action="typing")
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
@@ -897,10 +937,18 @@ def tg_send_message(chat_id: int | str, text: str, track: bool = False):
 
 
 def tg_send_photo_bytes(
-    chat_id: int | str, img_bytes: bytes, caption: str = "", track: bool = False
+    chat_id: int | str,
+    img_bytes: bytes,
+    caption: str = "",
+    track: bool = False,
+    typing_delay: float = 0.0,
 ):
     if not TELEGRAM_BOT_TOKEN:
         return
+    if typing_delay > 0:
+        wait_with_tg_typing(
+            chat_id, seconds=typing_delay, action="upload_photo"
+        )
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
@@ -975,7 +1023,11 @@ def _wa_post_with_retry(
 
 
 def wa_send_message(
-    chat_id: str, message: str, allow_group: bool = True, track: bool = False
+    chat_id: str,
+    message: str,
+    allow_group: bool = True,
+    track: bool = False,
+    delay_seconds: float = WA_SEND_DELAY_SECONDS,
 ) -> dict:
     target = (
         normalize_any_wa_chat_id(chat_id)
@@ -984,6 +1036,8 @@ def wa_send_message(
     )
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
+    if delay_seconds and delay_seconds > 0:
+        time.sleep(min(float(delay_seconds), 10.0))
     res = _wa_post_with_retry(
         "sendMessage",
         json_payload={"chatId": target, "message": message},
@@ -1099,12 +1153,18 @@ def _deliver_wa_and_report(
             tg_chat_id,
             f"Не нашла контакт «{recipient_query or 'получателя'}». Подскажи номер — сохраню и сразу отправлю.",
             track=True,
+            typing_delay=TYPING_DELAY_SECONDS,
         )
         return
 
     if not msg_text:
         set_pending_wa_send(str(tg_chat_id), resolved, None)
-        tg_send_message(tg_chat_id, f"Нашла {label}. Что написать?", track=True)
+        tg_send_message(
+            tg_chat_id,
+            f"Нашла {label}. Что написать?",
+            track=True,
+            typing_delay=TYPING_DELAY_SECONDS,
+        )
         return
 
     try:
@@ -1120,18 +1180,25 @@ def _deliver_wa_and_report(
             set_pending_wa_send(str(tg_chat_id), None, None)
             report = f"Написала {label}: «{msg_text}»."
             save_memory("telegram", str(tg_chat_id), "assistant", report)
-            tg_send_message(tg_chat_id, report, track=True)
+            tg_send_message(
+                tg_chat_id,
+                report,
+                track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
+            )
         else:
             tg_send_message(
                 tg_chat_id,
                 f"Не получилось отправить сообщение для {label} (код {res['status']}).",
                 track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
     except Exception as exc:
         tg_send_message(
             tg_chat_id,
             f"Не удалось отправить сообщение для {label}: {exc}",
             track=True,
+            typing_delay=TYPING_DELAY_SECONDS,
         )
 
 
@@ -1329,7 +1396,9 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
 
     if stripped == "/reset_rules":
         reset_rules()
-        tg_send_message(chat_id, "Все правила сброшены.")
+        tg_send_message(
+            chat_id, "Все правила сброшены.", typing_delay=TYPING_DELAY_SECONDS
+        )
         return True
 
     pend_rec, pend_msg = get_pending_wa_send(chat_str)
@@ -1349,7 +1418,10 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                     norm_phone, explicit_name=pend_rec or ""
                 )
                 tg_send_message(
-                    chat_id, f"Записала {label}. Что написать?", track=True
+                    chat_id,
+                    f"Записала {label}. Что написать?",
+                    track=True,
+                    typing_delay=TYPING_DELAY_SECONDS,
                 )
                 return True
         elif phone_match and pend_msg:
@@ -1390,7 +1462,10 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 else "Пока нет накопленных самоулучшений."
             )
             tg_send_message(
-                chat_id, f"Самоулучшения ({len(imps)}):\n{body}", track=True
+                chat_id,
+                f"Самоулучшения ({len(imps)}):\n{body}",
+                track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
         if action == "archive_stats":
@@ -1401,14 +1476,17 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 chat_id,
                 f"В архиве сохранено сообщений: всего {total_all} (в нашем чате {total_tg}, в WhatsApp {total_wa}).",
                 track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
         if action == "sync":
+            tg_send_chat_action(chat_id, action="typing")
             stats = sync_all_wa_chats_and_contacts()
             tg_send_message(
                 chat_id,
                 f"Синхронизировала контакты и чаты WA: контактов {stats['contacts']}, чатов {stats['chats']}, новых сообщений в архиве {stats['messages_imported']}.",
                 track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
         if action == "list":
@@ -1418,7 +1496,11 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 if rows
                 else "Пока пусто."
             )
-            tg_send_message(chat_id, f"Контакты и чаты WhatsApp:\n{lines}")
+            tg_send_message(
+                chat_id,
+                f"Контакты и чаты WhatsApp:\n{lines}",
+                typing_delay=TYPING_DELAY_SECONDS,
+            )
             return True
         if action == "delete":
             removed = delete_contact(c_name)
@@ -1427,27 +1509,37 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 f"Контакт «{_humanize_name(c_name)}» удалён."
                 if removed
                 else f"Контакт «{c_name}» не найден.",
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
         if action == "save":
             try:
                 upsert_contact(c_name, c_target)
                 tg_send_message(
-                    chat_id, f"Запомнила контакт «{_humanize_name(c_name)}»."
+                    chat_id,
+                    f"Запомнила контакт «{_humanize_name(c_name)}».",
+                    typing_delay=TYPING_DELAY_SECONDS,
                 )
             except Exception as exc:
                 tg_send_message(
-                    chat_id, f"Не удалось сохранить контакт: {exc}"
+                    chat_id,
+                    f"Не удалось сохранить контакт: {exc}",
+                    typing_delay=TYPING_DELAY_SECONDS,
                 )
             return True
 
     img_topic = extract_image_request(stripped)
     if img_topic:
+        tg_send_chat_action(chat_id, action="upload_photo")
         img_bytes = generate_image_bytes(img_topic)
         if img_bytes:
             set_pending_image_topic(chat_str, img_topic)
             tg_send_photo_bytes(
-                chat_id, img_bytes, caption=img_topic, track=True
+                chat_id,
+                img_bytes,
+                caption=img_topic,
+                track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             save_memory("telegram", chat_str, "user", stripped)
             save_memory(
@@ -1458,11 +1550,13 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
                 chat_id,
                 "Не получилось сгенерировать картинку, попробуй переформулировать.",
                 track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
         return True
 
     nat_wa = parse_natural_wa_intent(stripped, chat_str)
     if nat_wa:
+        tg_send_chat_action(chat_id, action="typing")
         save_memory("telegram", chat_str, "user", stripped)
         _deliver_wa_and_report(
             chat_id,
@@ -1474,6 +1568,7 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
 
     auto_rule = extract_auto_rule_from_owner_text(stripped)
     if auto_rule:
+        tg_send_chat_action(chat_id, action="typing")
         add_rule(auto_rule)
         reply = generate_reply_text(
             prompt=f"Запомнено правило/манера: «{auto_rule}». Подтверди кратко и следуй этому дальше.",
@@ -1482,7 +1577,9 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             is_owner=True,
             fast=True,
         )
-        tg_send_message(chat_id, reply, track=True)
+        tg_send_message(
+            chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
+        )
         return True
 
     return False
@@ -1525,6 +1622,7 @@ def telegram_webhook():
     try:
         voice = message.get("voice") or message.get("audio")
         if voice and voice.get("file_id"):
+            tg_send_chat_action(chat_id, action="typing")
             audio_bytes = tg_download_file(voice["file_id"])
             mime = voice.get("mime_type") or "audio/ogg"
             transcript = transcribe_audio_bytes(
@@ -1535,6 +1633,7 @@ def telegram_webhook():
                     chat_id,
                     "Не удалось разобрать голосовое сообщение.",
                     track=True,
+                    typing_delay=TYPING_DELAY_SECONDS,
                 )
                 return jsonify({"ok": True}), 200
             if is_owner and handle_owner_message(chat_id, transcript):
@@ -1542,11 +1641,14 @@ def telegram_webhook():
             reply = generate_reply_text(
                 transcript, "telegram", str(chat_id), is_owner=is_owner
             )
-            tg_send_message(chat_id, reply, track=True)
+            tg_send_message(
+                chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
+            )
             return jsonify({"ok": True}), 200
 
         photos = message.get("photo") or []
         if photos:
+            tg_send_chat_action(chat_id, action="typing")
             best_photo = photos[-1]
             img_bytes = tg_download_file(best_photo.get("file_id", ""))
             caption = (message.get("caption") or "").strip()
@@ -1564,12 +1666,19 @@ def telegram_webhook():
                     caption or "[Прислана картинка]",
                 )
                 save_memory("telegram", str(chat_id), "assistant", analysis)
-                tg_send_message(chat_id, analysis, track=True)
+                tg_send_message(
+                    chat_id,
+                    analysis,
+                    track=True,
+                    typing_delay=TYPING_DELAY_SECONDS,
+                )
             return jsonify({"ok": True}), 200
 
         text = (message.get("text") or "").strip()
         if not text:
             return jsonify({"ok": True}), 200
+
+        tg_send_chat_action(chat_id, action="typing")
 
         if is_owner and handle_owner_message(chat_id, text):
             return jsonify({"ok": True}), 200
@@ -1577,7 +1686,9 @@ def telegram_webhook():
         reply = generate_reply_text(
             text, "telegram", str(chat_id), is_owner=is_owner
         )
-        tg_send_message(chat_id, reply, track=True)
+        tg_send_message(
+            chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
+        )
     except Exception as exc:
         print(f"TG HANDLER ERROR: {exc}", flush=True)
         tg_send_message(chat_id, f"Ошибка обработки запроса: {exc}")
@@ -1669,6 +1780,10 @@ def whatsapp_webhook():
 
 
 init_db()
+start_background_sync()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
 start_background_sync()
 
 if __name__ == "__main__":
