@@ -106,6 +106,7 @@ def send_whatsapp_message(phone_or_chat: str, text: str):
         f"/sendMessage/{GREEN_API_TOKEN_INSTANCE}"
     )
     resp = requests.post(url, json={"chatId": chat_id, "message": text}, timeout=15)
+    print(f"WA SEND STATUS: {resp.status_code} BODY: {resp.text}", flush=True)
     if resp.ok:
         return f"Отправлено в WhatsApp ({chat_id})."
     return f"Ошибка отправки в WhatsApp: {resp.status_code} {resp.text}"
@@ -152,16 +153,20 @@ def process_telegram_update(payload: dict):
 
 def process_whatsapp_update(payload: dict):
     try:
-        if payload.get("typeWebhook") != "incomingMessageReceived":
+        webhook_type = payload.get("typeWebhook")
+        if webhook_type != "incomingMessageReceived":
+            print(f"WA SKIP typeWebhook={webhook_type}", flush=True)
             return
         sender_data = payload.get("senderData") or {}
         chat_id = str(sender_data.get("chatId") or "").strip()
         text = extract_whatsapp_text(payload)
+        print(f"WA PARSED chat_id={chat_id!r} text={text!r}", flush=True)
         if not chat_id or not text:
             return
 
         save_message("whatsapp", chat_id, "user", text)
         reply = ask_gemini("whatsapp", chat_id, text)
+        print(f"WA GEMINI REPLY: {reply!r}", flush=True)
         save_message("whatsapp", chat_id, "assistant", reply)
         send_whatsapp_message(chat_id, reply)
     except Exception as exc:
@@ -194,4 +199,4 @@ init_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port))
