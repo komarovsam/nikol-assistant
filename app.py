@@ -94,14 +94,14 @@ AUTO_SYNC_WA_CONTACTS = (
 AUTO_SELF_IMPROVE = (
     os.getenv("AUTO_SELF_IMPROVE") or "0"
 ).strip().lower() not in ("0", "false", "no")
-FORWARD_ALL_WA_CHATS = (
-    os.getenv("FORWARD_ALL_WA_CHATS") or "1"
+AUTO_REPLY_WA = (
+    os.getenv("AUTO_REPLY_WA") or "1"
 ).strip().lower() not in ("0", "false", "no")
 
 DAILY_CONTEXT_LIMIT = int(os.getenv("DAILY_CONTEXT_LIMIT") or "20")
 WEEKLY_SYNC_HOURS = float(os.getenv("WEEKLY_SYNC_HOURS") or "168")
 TYPING_DELAY_SECONDS = float(os.getenv("TYPING_DELAY_SECONDS") or "1.2")
-WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "1.2")
+WA_SEND_DELAY_SECONDS = float(os.getenv("WA_SEND_DELAY_SECONDS") or "1.5")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 _DB_INITIALIZED = False
@@ -318,6 +318,18 @@ def init_db(force: bool = False):
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wa_escalations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                wa_chat_id TEXT NOT NULL,
+                sender_label TEXT NOT NULL,
+                question_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         conn.commit()
     _DB_INITIALIZED = True
 
@@ -353,6 +365,53 @@ def is_weekly_sync_due() -> bool:
         return elapsed >= max(1.0, WEEKLY_SYNC_HOURS) * 3600.0
     except Exception:
         return True
+
+
+def create_wa_escalation(
+    wa_chat_id: str, sender_label: str, question_text: str
+):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE wa_escalations SET status = 'superseded' WHERE wa_chat_id = ? AND status = 'open'",
+            (str(wa_chat_id),),
+        )
+        conn.execute(
+            "INSERT INTO wa_escalations (wa_chat_id, sender_label, question_text, status) VALUES (?, ?, ?, 'open')",
+            (str(wa_chat_id), sender_label, question_text),
+        )
+        conn.commit()
+
+
+def get_latest_open_wa_escalation() -> dict | None:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            """
+            SELECT id, wa_chat_id, sender_label, question_text
+            FROM wa_escalations
+            WHERE status = 'open'
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0],
+        "wa_chat_id": row[1],
+        "sender_label": row[2],
+        "question_text": row[3],
+    }
+
+
+def close_wa_escalation(escalation_id: int):
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE wa_escalations SET status = 'answered' WHERE id = ?",
+            (int(escalation_id),),
+        )
+        conn.commit()
 
 
 def set_pending_image_topic(chat_id: str, topic: str | None):
@@ -512,6 +571,16 @@ def get_recent_messages(
         ).fetchall()
     rows.reverse()
     return [{"role": r, "content": c} for r, c in rows]
+
+
+def has_wa_assistant_replied(chat_id: str) -> bool:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM memory WHERE channel = 'whatsapp' AND chat_id = ? AND role = 'assistant' LIMIT 1",
+            (str(chat_id),),
+        ).fetchone()
+    return bool(row)
 
 
 def get_total_archive_count(
@@ -860,14 +929,24 @@ def build_system_prompt(is_owner: bool, channel: str = "telegram") -> str:
         if improvements
         else "- Самоулучшений пока не накоплено."
     )
-    user_context = (
-        "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем."
-        if is_owner
-        else f"Ты общаешься с собеседником в чате канала {channel}. Пиши естественно и учитывай правила."
-    )
+    if channel == "whatsapp":
+        channel_context = (
+            "Ты отвечаешь собеседнику в WhatsApp от имени помощницы Семёна Викторовича.\n"
+            "Правила общения в WhatsApp:\n"
+            "- Пиши просто, дружелюбно, естественно и без канцелярита.\n"
+            "- Отвечай на вопросы по существу, если хватает контекста диалога и общих знаний.\n"
+            "- Если собеседник спрашивает что-то личное, требующее уточнения у Семёна Викторовича или фактов, которых у тебя нет — "
+            "ровно в начале ответа напиши тег [NEED_OWNER] и дальше спокойно скажи собеседнику, что уточнишь у Семёна Викторовича и напишешь."
+        )
+    else:
+        channel_context = (
+            "Ты общаешься напрямую с Семёном Викторовичем — твоим владельцем и руководителем."
+            if is_owner
+            else f"Ты общаешься с собеседником в чате канала {channel}. Пиши естественно и учитывай правила."
+        )
     return (
         BASE_NICOLE_PROMPT
-        + f"{user_context}\n"
+        + f"{channel_context}\n"
         + f"Актуальные правила:\n{rules_block}\n"
         + f"Накопленные ориентиры:\n{improvements_block}\n"
     )
@@ -1379,6 +1458,77 @@ def generate_reply_text(
     return reply
 
 
+def _build_wa_intro_reply(sender_name: str, incoming_text: str) -> str:
+    clean_name = _humanize_name(sender_name)
+    greeting = f"Привет, {clean_name}!" if clean_name else "Привет!"
+    if not client:
+        return f"{greeting} Я Николь, помощница Семёна Викторовича. Чем могу помочь?"
+    try:
+        resp = _generate_with_fallback(
+            LIGHT_FALLBACK_CANDIDATES,
+            contents=(
+                "Собеседник впервые написал в WhatsApp. Составь ОЧЕНЬ короткий, живой и простой ответ (1-2 предложения): "
+                "представься как Николь — помощница Семёна Викторовича, спроси чем помочь, "
+                "и если он уже задал конкретный вопрос, на который у тебя нет точных фактов — аккуратно добавь, что уточнишь у Семёна Викторовича. "
+                "Если нужно уточнить у Семёна Викторовича — поставь в самом начале тег [NEED_OWNER].\n\n"
+                f"Имя собеседника: {clean_name or 'не указано'}\n"
+                f"Сообщение: {incoming_text}"
+            ),
+        )
+        out = (resp.text or "").strip()
+        if out:
+            return out
+    except Exception as exc:
+        print(f"WA INTRO GEN ERROR: {exc}", flush=True)
+    return f"{greeting} Я Николь, помощница Семёна Викторовича. Чем могу помочь?"
+
+
+def process_whatsapp_incoming(
+    chat_id: str, sender_name: str, text: str
+):
+    if not AUTO_REPLY_WA or not chat_id or not text:
+        return
+    if is_wa_group_chat(chat_id):
+        return
+
+    sender_label = format_contact_label(chat_id, explicit_name=sender_name)
+    first_turn = not has_wa_assistant_replied(chat_id)
+
+    save_memory("whatsapp", chat_id, "user", text)
+
+    if first_turn:
+        raw_reply = _build_wa_intro_reply(sender_name, text)
+    else:
+        raw_reply = generate_reply_text(
+            prompt=text,
+            channel="whatsapp",
+            chat_id=chat_id,
+            is_owner=False,
+        )
+
+    need_owner = False
+    clean_reply = raw_reply.strip()
+    if clean_reply.startswith("[NEED_OWNER]"):
+        need_owner = True
+        clean_reply = clean_reply[len("[NEED_OWNER]") :].strip()
+    elif re.search(r"уточн\w*\s+у\s+сем[ёе]на\s+викторович", clean_reply, re.I):
+        need_owner = True
+
+    if not clean_reply:
+        clean_reply = "Хорошо, уточню у Семёна Викторовича и напишу."
+
+    wa_send_message(chat_id, clean_reply, allow_group=True, track=True)
+
+    if need_owner and OWNER_TELEGRAM_ID:
+        create_wa_escalation(chat_id, sender_label, text)
+        tg_send_message(
+            OWNER_TELEGRAM_ID,
+            f"В WhatsApp от {sender_label} спросили то, чего я не знаю:\n«{text}»\n\nНапиши ответ сюда — я передам.",
+            track=False,
+            typing_delay=TYPING_DELAY_SECONDS,
+        )
+
+
 def handle_owner_message(chat_id: int | str, text: str) -> bool:
     stripped = text.strip()
     chat_str = str(chat_id)
@@ -1437,6 +1587,27 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             set_pending_wa_send(chat_str, None, None)
             _deliver_wa_and_report(
                 chat_id, stripped, pend_msg, allow_group=True
+            )
+            return True
+
+    open_esc = get_latest_open_wa_escalation()
+    if open_esc and not extract_contact_command(stripped) and not extract_image_request(stripped):
+        m_relay = re.match(
+            r"^(?:передай|ответь|напиши\s+в\s+ответ|скажи\s+ему|скажи\s+ей)\s*[:\-]?\s*(.+)$",
+            stripped,
+            flags=re.I | re.S,
+        )
+        if m_relay:
+            answer_for_wa = m_relay.group(1).strip()
+            wa_send_message(
+                open_esc["wa_chat_id"], answer_for_wa, allow_group=True, track=True
+            )
+            close_wa_escalation(open_esc["id"])
+            tg_send_message(
+                chat_id,
+                f"Передала {open_esc['sender_label']}: «{answer_for_wa}».",
+                track=True,
+                typing_delay=TYPING_DELAY_SECONDS,
             )
             return True
 
@@ -1583,6 +1754,7 @@ def index():
                 "assistant": "Nicole",
                 "strong_model": STRONG_MODEL,
                 "light_model": LIGHT_MODEL,
+                "auto_reply_wa": AUTO_REPLY_WA,
                 "daily_context_limit": DAILY_CONTEXT_LIMIT,
                 "weekly_sync_hours": WEEKLY_SYNC_HOURS,
             }
@@ -1758,14 +1930,11 @@ def whatsapp_webhook():
     if not chat_id or not text:
         return jsonify({"ok": True}), 200
 
-    save_memory("whatsapp", chat_id, "user", text)
-    if OWNER_TELEGRAM_ID and FORWARD_ALL_WA_CHATS:
-        sender_label = format_contact_label(chat_id, explicit_name=sender_name)
-        tg_send_message(
-            OWNER_TELEGRAM_ID,
-            f"WhatsApp от {sender_label}:\n{text}",
-            track=False,
-        )
+    threading.Thread(
+        target=process_whatsapp_incoming,
+        args=(chat_id, sender_name, text),
+        daemon=True,
+    ).start()
 
     return jsonify({"ok": True}), 200
 
