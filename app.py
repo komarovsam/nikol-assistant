@@ -14,6 +14,21 @@ import requests
 
 app = Flask(__name__)
 
+# --- Промпт для генерации/обновления app.py без прошлых ошибок ---
+NICOLE_APP_PROMPT = """
+Напиши полный, готовый к запуску на Render однофайловый скрипт app.py на Python (Flask + gunicorn) для личного AI-ассистента Николь (Telegram + WhatsApp через GreenAPI + Google Gemini API).
+
+Строгие требования к коду, чтобы исключить все прошлые ошибки:
+1. Никаких лишних скобок, кавычек, пробелов или переносов строк внутри URL: все ссылки к Telegram API должны начинаться строго с "https://api.telegram.org/bot..." и "https://api.telegram.org/file/bot...".
+2. Все переменные окружения (TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, GREEN_API_ID_INSTANCE / GREENAPI_INSTANCE_ID, GREEN_API_TOKEN_INSTANCE / GREENAPI_TOKEN, имена моделей и базовые URL) очищай от любых пробельных символов через re.sub(r"\s+", "", val or "").
+3. Никогда не выводи полный токен бота или секретные ключи в print/логи; при ошибках запросов к Telegram API логируй статус и текст ответа.
+4. Добавь статус "печатает..." в обоих каналах:
+   - в Telegram — через sendChatAction (typing / upload_photo / upload_document / find_location), включая фоновое удержание статуса во время долгих операций (run_with_tg_typing) и паузу перед отправкой;
+   - в WhatsApp через GreenAPI — через sendChatState (chatPresence: "typing") перед отправкой сообщения/файла/локации и при входящем обращении, в безопасном блоке try/except, чтобы возможные ограничения аккаунта не мешали доставке.
+5. Сохрани SQLite-хранилище (инициализация при старте и создание директории БД), маршруты GET /, POST /telegram/webhook, POST /whatsapp/webhook, работу с памятью диалогов, контактами, генерацией и разбором картинок, голосом, документами, поиском в интернете, местами/геолокацией и эскалацией вопросов из WhatsApp владельцу в Telegram.
+6. Проверь синтаксис всего файла: корректные комментарии с #, корректное __name__, отсутствие незакрытых скобок/кавычек и обрезанных строк. Верни только готовый код app.py без лишних пояснений.
+"""
+
 # --- Модели и настройки ---
 STRONG_MODEL = re.sub(
     r"\s+",
@@ -1175,7 +1190,7 @@ def find_places_with_links_and_coords(query: str) -> list[dict]:
                             f"{item['name']} {DEFAULT_CITY_CONTEXT}"
                         )
                         url_val = (
-                            f"[https://www.google.com/maps/search/?api=1&query=](https://www.google.com/maps/search/?api=1&query=){encoded_q}"
+                            f"https://www.google.com/maps/search/?api=1&query={encoded_q}"
                         )
                     cleaned_items.append(
                         {
@@ -1289,11 +1304,13 @@ def tg_send_chat_action(chat_id: int | str, action: str = "typing"):
     if not TELEGRAM_BOT_TOKEN or not chat_id:
         return
     try:
-        requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendChatAction",
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendChatAction",
             json={"chat_id": chat_id, "action": action},
             timeout=(3, 8),
         )
+        if r.status_code != 200:
+            print(f"TG CHAT ACTION [{r.status_code}]: {r.text}", flush=True)
     except Exception as exc:
         print(f"TG CHAT ACTION ERROR: {exc}", flush=True)
 
@@ -1306,8 +1323,37 @@ def wait_with_tg_typing(
     total = max(0.0, float(seconds or 0.0))
     if total <= 0:
         return
-    tg_send_chat_action(chat_id, action=action)
-    time.sleep(min(total, 4.0))
+    elapsed = 0.0
+    step = 4.0
+    while elapsed < total:
+        tg_send_chat_action(chat_id, action=action)
+        chunk = min(step, total - elapsed)
+        time.sleep(chunk)
+        elapsed += chunk
+
+
+def run_with_tg_typing(
+    chat_id: int | str,
+    fn,
+    *args,
+    action: str = "typing",
+    interval: float = 4.0,
+    **kwargs,
+):
+    stop_event = threading.Event()
+
+    def _keep_typing():
+        while not stop_event.is_set():
+            tg_send_chat_action(chat_id, action=action)
+            stop_event.wait(max(1.0, float(interval)))
+
+    th = threading.Thread(target=_keep_typing, daemon=True)
+    th.start()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        stop_event.set()
+        th.join(timeout=0.5)
 
 
 def tg_send_message(
@@ -1318,16 +1364,23 @@ def tg_send_message(
 ):
     if not TELEGRAM_BOT_TOKEN or not text:
         return
-    if typing_delay > 0:
-        wait_with_tg_typing(chat_id, seconds=typing_delay, action="typing")
+    delay = typing_delay if typing_delay > 0 else TYPING_DELAY_SECONDS
+    if delay > 0:
+        wait_with_tg_typing(chat_id, seconds=delay, action="typing")
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
     for idx, chunk in enumerate(chunks):
+        if idx > 0:
+            wait_with_tg_typing(
+                chat_id, seconds=min(1.5, max(0.5, delay)), action="typing"
+            )
         try:
             r = requests.post(
-                f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage",
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
                 json={"chat_id": chat_id, "text": chunk},
                 timeout=(6, 15),
             )
+            if r.status_code != 200:
+                print(f"TG SEND [{r.status_code}]: {r.text}", flush=True)
             if track and idx == 0 and r.status_code == 200:
                 msg_id = ((r.json() or {}).get("result") or {}).get(
                     "message_id"
@@ -1346,19 +1399,20 @@ def tg_send_photo_bytes(
 ):
     if not TELEGRAM_BOT_TOKEN:
         return
-    if typing_delay > 0:
-        wait_with_tg_typing(
-            chat_id, seconds=typing_delay, action="upload_photo"
-        )
+    delay = typing_delay if typing_delay > 0 else TYPING_DELAY_SECONDS
+    if delay > 0:
+        wait_with_tg_typing(chat_id, seconds=delay, action="upload_photo")
     try:
         r = requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendPhoto",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
             data={"chat_id": chat_id, "caption": caption[:1024]},
             files={
                 "photo": ("nicole.png", io.BytesIO(img_bytes), "image/png")
             },
             timeout=(8, 25),
         )
+        if r.status_code != 200:
+            print(f"TG SEND PHOTO [{r.status_code}]: {r.text}", flush=True)
         if track and r.status_code == 200:
             msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
             record_sent_message(
@@ -1378,17 +1432,18 @@ def tg_send_document_bytes(
 ):
     if not TELEGRAM_BOT_TOKEN or not doc_bytes:
         return
-    if typing_delay > 0:
-        wait_with_tg_typing(
-            chat_id, seconds=typing_delay, action="upload_document"
-        )
+    delay = typing_delay if typing_delay > 0 else TYPING_DELAY_SECONDS
+    if delay > 0:
+        wait_with_tg_typing(chat_id, seconds=delay, action="upload_document")
     try:
         r = requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendDocument",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
             data={"chat_id": chat_id, "caption": (caption or "")[:1024]},
             files={"document": (file_name, io.BytesIO(doc_bytes))},
             timeout=(8, 30),
         )
+        if r.status_code != 200:
+            print(f"TG SEND DOC [{r.status_code}]: {r.text}", flush=True)
         if track and r.status_code == 200:
             msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
             record_sent_message(
@@ -1406,13 +1461,12 @@ def tg_send_location(
 ):
     if not TELEGRAM_BOT_TOKEN:
         return
-    if typing_delay > 0:
-        wait_with_tg_typing(
-            chat_id, seconds=typing_delay, action="find_location"
-        )
+    delay = typing_delay if typing_delay > 0 else TYPING_DELAY_SECONDS
+    if delay > 0:
+        wait_with_tg_typing(chat_id, seconds=delay, action="find_location")
     try:
         r = requests.post(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendLocation",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendLocation",
             json={
                 "chat_id": chat_id,
                 "latitude": float(lat),
@@ -1420,6 +1474,8 @@ def tg_send_location(
             },
             timeout=(6, 15),
         )
+        if r.status_code != 200:
+            print(f"TG SEND LOCATION [{r.status_code}]: {r.text}", flush=True)
         if r.status_code == 200:
             msg_id = ((r.json() or {}).get("result") or {}).get("message_id")
             record_sent_message(
@@ -1434,7 +1490,7 @@ def tg_download_file(file_id: str) -> bytes | None:
         return None
     try:
         info = requests.get(
-            f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/getFile",
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
             params={"file_id": file_id},
             timeout=(6, 15),
         ).json()
@@ -1442,13 +1498,38 @@ def tg_download_file(file_id: str) -> bytes | None:
         if not file_path:
             return None
         content = requests.get(
-            f"[https://api.telegram.org/file/bot](https://api.telegram.org/file/bot){TELEGRAM_BOT_TOKEN}/{file_path}",
+            f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}",
             timeout=(8, 20),
         )
         return content.content if content.status_code == 200 else None
     except Exception as exc:
         print(f"TG DOWNLOAD ERROR: {exc}", flush=True)
         return None
+
+
+def wa_send_typing(chat_id: str, duration_seconds: float = 1.2):
+    if not GREENAPI_INSTANCE_ID or not GREENAPI_TOKEN or not chat_id:
+        return
+    target = normalize_any_wa_chat_id(chat_id)
+    if not target:
+        return
+    for base_url in GREENAPI_BASE_URLS:
+        url = (
+            f"{base_url}/waInstance{GREENAPI_INSTANCE_ID}/"
+            f"sendChatState/{GREENAPI_TOKEN}"
+        )
+        try:
+            r = requests.post(
+                url,
+                json={"chatId": target, "chatPresence": "typing"},
+                timeout=(3, 6),
+            )
+            if r.status_code == 200:
+                break
+        except Exception:
+            pass
+    if duration_seconds > 0:
+        time.sleep(min(float(duration_seconds), 3.0))
 
 
 def _wa_post_with_retry(
@@ -1503,8 +1584,8 @@ def wa_send_message(
     )
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
-    if delay_seconds and delay_seconds > 0:
-        time.sleep(min(float(delay_seconds), 4.0))
+    pause = delay_seconds if delay_seconds and delay_seconds > 0 else WA_SEND_DELAY_SECONDS
+    wa_send_typing(target, duration_seconds=pause)
     res = _wa_post_with_retry(
         "sendMessage",
         json_payload={"chatId": target, "message": message},
@@ -1538,8 +1619,8 @@ def wa_send_file_bytes(
         raise ValueError("Некорректный получатель WhatsApp")
     if not file_bytes:
         raise ValueError("Пустое содержимое файла")
-    if delay_seconds and delay_seconds > 0:
-        time.sleep(min(float(delay_seconds), 4.0))
+    pause = delay_seconds if delay_seconds and delay_seconds > 0 else WA_SEND_DELAY_SECONDS
+    wa_send_typing(target, duration_seconds=pause)
 
     last_exc = None
     for base_url in GREENAPI_BASE_URLS:
@@ -1606,8 +1687,8 @@ def wa_send_location(
     )
     if not target:
         raise ValueError("Некорректный получатель WhatsApp")
-    if delay_seconds and delay_seconds > 0:
-        time.sleep(min(float(delay_seconds), 4.0))
+    pause = delay_seconds if delay_seconds and delay_seconds > 0 else WA_SEND_DELAY_SECONDS
+    wa_send_typing(target, duration_seconds=pause)
     payload = {
         "chatId": target,
         "latitude": float(lat),
@@ -2116,6 +2197,7 @@ def process_whatsapp_incoming(
     try:
         if not AUTO_REPLY_WA or not chat_id or not text or is_wa_group_chat(chat_id):
             return
+        wa_send_typing(chat_id, duration_seconds=0.8)
         sender_label = format_contact_label(chat_id, explicit_name=sender_name)
         first_turn = not has_wa_assistant_replied(chat_id)
         save_memory("whatsapp", chat_id, "user", text)
@@ -2324,8 +2406,12 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
             )
             return True
         if action == "sync":
-            tg_send_chat_action(chat_id, action="typing")
-            stats = sync_all_wa_chats_and_contacts(force=True)
+            stats = run_with_tg_typing(
+                chat_id,
+                sync_all_wa_chats_and_contacts,
+                force=True,
+                action="typing",
+            )
             tg_send_message(
                 chat_id,
                 f"Синхронизировала контакты и чаты WA: контактов {stats['contacts']}, чатов {stats['chats']}, новых сообщений {stats['messages_imported']}.",
@@ -2375,8 +2461,9 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
     doc_req = extract_document_request(stripped)
     if doc_req:
         ext, topic = doc_req
-        tg_send_chat_action(chat_id, action="upload_document")
-        base_name, doc_text = build_document_content(topic)
+        base_name, doc_text = run_with_tg_typing(
+            chat_id, build_document_content, topic, action="upload_document"
+        )
         file_name = f"{base_name}.{ext}"
         tg_send_document_bytes(
             chat_id,
@@ -2394,8 +2481,9 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
 
     img_topic = extract_image_request(stripped)
     if img_topic:
-        tg_send_chat_action(chat_id, action="upload_photo")
-        img_bytes = generate_image_bytes(img_topic)
+        img_bytes = run_with_tg_typing(
+            chat_id, generate_image_bytes, img_topic, action="upload_photo"
+        )
         if img_bytes:
             set_pending_image_topic(chat_str, img_topic)
             tg_send_photo_bytes(
@@ -2422,32 +2510,41 @@ def handle_owner_message(chat_id: int | str, text: str) -> bool:
         return True
 
     if is_place_or_leisure_query(stripped):
-        tg_send_chat_action(chat_id, action="find_location")
-        if deliver_places_to_telegram(chat_id, stripped):
+        if run_with_tg_typing(
+            chat_id,
+            deliver_places_to_telegram,
+            chat_id,
+            stripped,
+            action="find_location",
+        ):
             return True
 
     nat_wa = parse_natural_wa_intent(stripped, chat_str)
     if nat_wa:
-        tg_send_chat_action(chat_id, action="typing")
         save_memory("telegram", chat_str, "user", stripped)
-        _deliver_wa_and_report(
+        run_with_tg_typing(
+            chat_id,
+            _deliver_wa_and_report,
             chat_id,
             nat_wa["recipient_query"],
             nat_wa["message"],
             allow_group=True,
+            action="typing",
         )
         return True
 
     auto_rule = extract_auto_rule_from_owner_text(stripped)
     if auto_rule:
-        tg_send_chat_action(chat_id, action="typing")
         add_rule(auto_rule)
-        reply = generate_reply_text(
+        reply = run_with_tg_typing(
+            chat_id,
+            generate_reply_text,
             prompt=f"Запомнено правило/манера: «{auto_rule}». Подтверди кратко и следуй этому дальше.",
             channel="telegram",
             chat_id=chat_str,
             is_owner=True,
             use_strong=False,
+            action="typing",
         )
         tg_send_message(
             chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
@@ -2482,11 +2579,16 @@ def _process_telegram_payload(payload: dict):
 
         voice = message.get("voice") or message.get("audio")
         if voice and voice.get("file_id"):
-            tg_send_chat_action(chat_id, action="typing")
-            audio_bytes = tg_download_file(voice["file_id"])
+            audio_bytes = run_with_tg_typing(
+                chat_id, tg_download_file, voice["file_id"], action="typing"
+            )
             mime = voice.get("mime_type") or "audio/ogg"
-            transcript = transcribe_audio_bytes(
-                audio_bytes or b"", mime_type=mime
+            transcript = run_with_tg_typing(
+                chat_id,
+                transcribe_audio_bytes,
+                audio_bytes or b"",
+                mime_type=mime,
+                action="typing",
             )
             if not transcript:
                 tg_send_message(
@@ -2498,12 +2600,15 @@ def _process_telegram_payload(payload: dict):
                 return
             if is_owner and handle_owner_message(chat_id, transcript):
                 return
-            reply = generate_reply_text(
+            reply = run_with_tg_typing(
+                chat_id,
+                generate_reply_text,
                 transcript,
                 "telegram",
                 str(chat_id),
                 is_owner=is_owner,
                 use_strong=True,
+                action="typing",
             )
             tg_send_message(
                 chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
@@ -2512,16 +2617,23 @@ def _process_telegram_payload(payload: dict):
 
         photos = message.get("photo") or []
         if photos:
-            tg_send_chat_action(chat_id, action="typing")
             best_photo = photos[-1]
-            img_bytes = tg_download_file(best_photo.get("file_id", ""))
+            img_bytes = run_with_tg_typing(
+                chat_id,
+                tg_download_file,
+                best_photo.get("file_id", ""),
+                action="typing",
+            )
             caption = (message.get("caption") or "").strip()
             if img_bytes:
-                analysis = analyze_image_bytes(
+                analysis = run_with_tg_typing(
+                    chat_id,
+                    analyze_image_bytes,
                     img_bytes,
                     mime_type="image/jpeg",
                     prompt=caption,
                     is_owner=is_owner,
+                    action="typing",
                 )
                 save_memory(
                     "telegram",
@@ -2549,8 +2661,15 @@ def _process_telegram_payload(payload: dict):
         if is_owner and handle_owner_message(chat_id, text):
             return
 
-        reply = generate_reply_text(
-            text, "telegram", str(chat_id), is_owner=is_owner, use_strong=True
+        reply = run_with_tg_typing(
+            chat_id,
+            generate_reply_text,
+            text,
+            "telegram",
+            str(chat_id),
+            is_owner=is_owner,
+            use_strong=True,
+            action="typing",
         )
         tg_send_message(
             chat_id, reply, track=True, typing_delay=TYPING_DELAY_SECONDS
