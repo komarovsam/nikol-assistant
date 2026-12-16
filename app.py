@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 import os
@@ -6,39 +5,35 @@ import re
 import sqlite3
 import time
 from flask import Flask, jsonify, request
-from openai import OpenAI
+from google import genai
+from google.genai import types
 import requests
 
 app = Flask(__name__)
 
 # ==========================================
-# 1. НАСТРОЙКИ И УЗЛЫ ПОДКЛЮЧЕНИЯ
+# 1. НАСТРОЙКИ ИЗ ОКРУЖЕНИЯ (БЕЗ СЕКРЕТОВ В КОДЕ)
 # ==========================================
-TELEGRAM_BOT_TOKEN = os.environ.get(
-    'TELEGRAM_BOT_TOKEN', '9126753593:AAHjV9JYuP-qAwHK-VyDhhjKPWNch0CxxMQ'
-)
-OPENAI_API_KEY = os.environ.get(
-    'OPENAI_API_KEY',
-    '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',
-)
+TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 
-# Ограничение доступа в Telegram: укажите ваш числовой Telegram ID в ALLOWED_TELEGRAM_USER_ID,
-# чтобы управлять ботом могли только вы.
+# Ваш числовой Telegram ID — чтобы управлять ботом в Telegram могли только вы
 ALLOWED_TELEGRAM_USER_ID = os.environ.get('ALLOWED_TELEGRAM_USER_ID', '').strip()
 
-# Узел WhatsApp (Green-API или кастомный шлюз):
-# Задайте WHATSAPP_API_URL (например https://7103.api.green-api.com),
-# WHATSAPP_INSTANCE_ID и WHATSAPP_API_TOKEN (или полный base URL с /waInstance... и токеном)
+# Узел WhatsApp (Green-API или совместимый шлюз)
 WHATSAPP_API_URL = os.environ.get('WHATSAPP_API_URL', '').strip().rstrip('/')
-WHATSAPP_MEDIA_URL = (
-    os.environ.get('WHATSAPP_MEDIA_URL', '').strip().rstrip('/')
-)
+WHATSAPP_MEDIA_URL = os.environ.get('WHATSAPP_MEDIA_URL', '').strip().rstrip('/')
 WHATSAPP_INSTANCE_ID = os.environ.get('WHATSAPP_INSTANCE_ID', '').strip()
 WHATSAPP_API_TOKEN = os.environ.get('WHATSAPP_API_TOKEN', '').strip()
 
 DB_PATH = os.environ.get('DB_PATH', 'assistant_hub.db')
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+TEXT_MODEL = os.environ.get('GEMINI_TEXT_MODEL', 'gemini-2.5-flash').strip()
+IMAGE_MODEL = os.environ.get(
+    'GEMINI_IMAGE_MODEL', 'gemini-2.5-flash-image'
+).strip()
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 TG_API = f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}'
 
 SYSTEM_PROMPT = """Ты — личный ассистент Семёна (Семёна Викторовича). Твоя голова работает исключительно через Telegram: Семён даёт тебе задачи текстом или голосом, а ты исполняешь их, в том числе работаешь с WhatsApp (отправляешь сообщения, картинки, ведёшь контакты).
@@ -50,18 +45,17 @@ SYSTEM_PROMPT = """Ты — личный ассистент Семёна (Сем
 - если не хватает номера или контакта для WhatsApp — скажи прямо и коротко, без лишних слов.
 
 Когда нужно выполнить действие в WhatsApp или сгенерировать картинку, в самом конце ответа добавь блок в точном формате (в Telegram этот блок скрывается и обрабатывается кодом):
-[WA_ACTION: {"phone": "77001234567", "text": "текст для whatsapp", "image_prompt": "описание картинки или пустая строка", "voice_reply": false}]
+[WA_ACTION: {"phone": "77001234567", "text": "текст для whatsapp", "image_prompt": "описание картинки или пустая строка"}]
 
 Правила для WA_ACTION:
 - если картинку рисовать не нужно — "image_prompt": "";
-- если нужно только нарисовать картинку для Семёна в Telegram — "phone": "", "image_prompt": "описание";
-- если нужно отправить картинку в WhatsApp — укажи "phone", "image_prompt" и при необходимости подпись в "text";
-- если Семён просит ответить голосом — поставь "voice_reply": true.
+- если нужно только сгенерировать картинку для Семёна в Telegram — "phone": "", "image_prompt": "описание";
+- если нужно отправить картинку в WhatsApp — укажи "phone", "image_prompt" и при необходимости подпись в "text".
 """
 
 
 # ==========================================
-# 2. БАЗА ДАННЫХ (ИСТОРИЯ И КОНТАКТЫ)
+# 2. БАЗА ДАННЫХ (ИСТОРИЯ И КОНТАКТЫ WA)
 # ==========================================
 def init_db():
   conn = sqlite3.connect(DB_PATH)
@@ -121,15 +115,15 @@ def save_contact(alias, phone):
   return True
 
 
-def get_history(user_id, limit=24):
+def build_prompt_with_history(user_id, new_user_text):
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
   cur.execute(
       (
           'SELECT role, content FROM messages WHERE user_id = ? ORDER BY id'
-          ' DESC LIMIT ?'
+          ' DESC LIMIT 20'
       ),
-      (str(user_id), limit),
+      (str(user_id),),
   )
   rows = cur.fetchall()
   conn.close()
@@ -137,7 +131,7 @@ def get_history(user_id, limit=24):
 
   contacts = get_all_contacts()
   contacts_line = (
-      '\nСохранённые контакты WhatsApp: '
+      'Сохранённые контакты WhatsApp: '
       + (
           ', '.join(f'{name}: {phone}' for name, phone in contacts.items())
           if contacts
@@ -145,16 +139,21 @@ def get_history(user_id, limit=24):
       )
   )
 
-  msgs = [{'role': 'system', 'content': SYSTEM_PROMPT + contacts_line}]
+  lines = [contacts_line, '', 'История переписки:']
   for role, content in rows:
-    msgs.append({'role': role, 'content': content})
-  return msgs
+    who = 'Семён' if role == 'user' else 'Ассистент'
+    lines.append(f'{who}: {content}')
+  lines.append(f'Семён: {new_user_text}')
+  lines.append('Ассистент:')
+  return '\n'.join(lines)
 
 
 # ==========================================
 # 3. УЗЕЛ TELEGRAM (TYPING, ГОЛОС, ФАЙЛЫ)
 # ==========================================
 def tg_send_typing(chat_id, action='typing'):
+  if not TELEGRAM_BOT_TOKEN:
+    return
   try:
     requests.post(
         f'{TG_API}/sendChatAction',
@@ -166,7 +165,7 @@ def tg_send_typing(chat_id, action='typing'):
 
 
 def tg_send_text(chat_id, text):
-  if not text:
+  if not text or not TELEGRAM_BOT_TOKEN:
     return
   try:
     requests.post(
@@ -179,6 +178,8 @@ def tg_send_text(chat_id, text):
 
 
 def tg_send_photo_bytes(chat_id, img_bytes, caption=''):
+  if not TELEGRAM_BOT_TOKEN or not img_bytes:
+    return
   try:
     requests.post(
         f'{TG_API}/sendPhoto',
@@ -190,18 +191,9 @@ def tg_send_photo_bytes(chat_id, img_bytes, caption=''):
     print(f'[TG sendPhoto error] {e}')
 
 
-def tg_send_voice_bytes(chat_id, audio_bytes):
-  try:
-    requests.post(
-        f'{TG_API}/sendVoice',
-        files={'voice': ('reply.ogg', io.BytesIO(audio_bytes), 'audio/ogg')},
-        timeout=20,
-    )
-  except Exception as e:
-    print(f'[TG sendVoice error] {e}')
-
-
 def tg_download_voice(file_id):
+  if not TELEGRAM_BOT_TOKEN:
+    return None
   info = requests.get(
       f'{TG_API}/getFile', params={'file_id': file_id}, timeout=10
   ).json()
@@ -215,64 +207,74 @@ def tg_download_voice(file_id):
 
 
 # ==========================================
-# 4. УЗЕЛ OPENAI (ГОЛОС, ТЕКСТ, КАРТИНКИ)
+# 4. УЗЕЛ GEMINI (ГОЛОС, ТЕКСТ, КАРТИНКИ)
 # ==========================================
 def transcribe_voice(ogg_bytes):
-  try:
-    buf = io.BytesIO(ogg_bytes)
-    buf.name = 'voice.ogg'
-    res = client.audio.transcriptions.create(model='whisper-1', file=buf)
-    return (res.text or '').strip()
-  except Exception as e:
-    print(f'[Whisper error] {e}')
-    return None
-
-
-def synthesize_voice(text):
-  if not text:
+  if not client or not ogg_bytes:
     return None
   try:
-    clean_text = text[:1500]
-    speech = client.audio.speech.create(
-        model='tts-1',
-        voice='onyx',
-        input=clean_text,
-        response_format='opus',
+    resp = client.models.generate_content(
+        model=TEXT_MODEL,
+        contents=[
+            types.Part.from_bytes(data=ogg_bytes, mime_type='audio/ogg'),
+            (
+                'Распознай речь из этого голосового сообщения максимально точно'
+                ' и верни только расшифрованный текст без пояснений и'
+                ' кавычек.'
+            ),
+        ],
     )
-    return speech.read()
+    return (resp.text or '').strip()
   except Exception as e:
-    print(f'[TTS error] {e}')
+    print(f'[Gemini audio error] {e}')
     return None
 
 
 def generate_image_bytes(prompt):
-  for model_name in ('gpt-image-2', 'gpt-image-1.5'):
-    try:
-      img = client.images.generate(
-          model=model_name,
-          prompt=prompt,
-          size='1024x1024',
-      )
-      b64_data = img.data[0].b64_json
-      if b64_data:
-        return base64.b64decode(b64_data)
-      if getattr(img.data[0], 'url', None):
-        return requests.get(img.data[0].url, timeout=25).content
-    except Exception as e:
-      print(f'[Image gen error {model_name}] {e}')
+  if not client or not prompt:
+    return None
+  try:
+    resp = client.models.generate_content(
+        model=IMAGE_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_modalities=['IMAGE', 'TEXT'],
+        ),
+    )
+    candidates = getattr(resp, 'candidates', None) or []
+    for cand in candidates:
+      content = getattr(cand, 'content', None)
+      parts = getattr(content, 'parts', None) or []
+      for part in parts:
+        inline_data = getattr(part, 'inline_data', None)
+        if inline_data and getattr(inline_data, 'data', None):
+          raw = inline_data.data
+          if isinstance(raw, bytes):
+            return raw
+          if isinstance(raw, str):
+            import base64
+
+            return base64.b64decode(raw)
+  except Exception as e:
+    print(f'[Gemini image error] {e}')
   return None
 
 
-def run_llm(messages):
+def run_llm(full_prompt):
+  if not client:
+    return 'не задан GEMINI_API_KEY в переменных окружения'
   try:
-    resp = client.chat.completions.create(
-        model='gpt-4o-mini',
-        messages=messages,
-        temperature=0.88,
+    resp = client.models.generate_content(
+        model=TEXT_MODEL,
+        contents=full_prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.88,
+        ),
     )
-    return resp.choices[0].message.content or ''
+    return resp.text or ''
   except Exception as e:
-    return f'блин тут небольшой сбой с моделью: {e}'
+    return f'блин тут небольшой сбой с gemini: {e}'
 
 
 # ==========================================
@@ -309,7 +311,6 @@ def wa_send_with_typing(phone, text='', img_bytes=None, caption=''):
     )
 
   chat_id = f'{clean_phone}@c.us'
-  # Длительность статуса «печатает» в миллисекундах (от 1500 до 10000 мс)
   typing_ms = int(min(max(len(text or caption or '') * 45, 2000), 10000))
 
   try:
@@ -382,8 +383,11 @@ def health():
   api_base, _ = _wa_base_prefix()
   return jsonify({
       'status': 'ok',
+      'engine': 'gemini',
       'head': 'telegram',
       'executor': 'whatsapp',
+      'tg_token_set': bool(TELEGRAM_BOT_TOKEN),
+      'gemini_key_set': bool(GEMINI_API_KEY),
       'restricted_to_user': bool(ALLOWED_TELEGRAM_USER_ID),
       'whatsapp_ready': bool(api_base),
   })
@@ -430,22 +434,20 @@ def telegram_webhook():
       tg_send_text(chat_id, 'формат: /контакт имя 77001234567')
     return 'OK', 200
 
+  full_prompt = build_prompt_with_history(user_id, user_text)
   save_msg(user_id, 'user', user_text)
-  history = get_history(user_id)
-  raw_reply = run_llm(history)
+  raw_reply = run_llm(full_prompt)
   visible_reply, wa_action = parse_wa_action(raw_reply)
 
   img_bytes = None
   wa_phone = ''
   wa_text = ''
   img_prompt = ''
-  voice_reply = False
 
   if wa_action and isinstance(wa_action, dict):
     wa_phone = str(wa_action.get('phone') or '').strip()
     wa_text = str(wa_action.get('text') or '').strip()
     img_prompt = str(wa_action.get('image_prompt') or '').strip()
-    voice_reply = bool(wa_action.get('voice_reply'))
 
     if img_prompt:
       tg_send_typing(chat_id, 'upload_photo')
@@ -453,6 +455,10 @@ def telegram_webhook():
       if img_bytes and not wa_phone:
         tg_send_photo_bytes(
             chat_id, img_bytes, caption=visible_reply or 'готово'
+        )
+      elif not img_bytes and not wa_phone:
+        visible_reply = (
+            f'{visible_reply}\nне вышло нарисовать картинку, глянь логи'.strip()
         )
 
     if wa_phone:
@@ -467,14 +473,8 @@ def telegram_webhook():
 
   save_msg(user_id, 'assistant', visible_reply)
 
-  if not (img_bytes and not wa_phone):
-    if visible_reply:
-      tg_send_text(chat_id, visible_reply)
-    if voice_reply and visible_reply:
-      tg_send_typing(chat_id, 'record_voice')
-      audio_out = synthesize_voice(visible_reply)
-      if audio_out:
-        tg_send_voice_bytes(chat_id, audio_out)
+  if not (img_bytes and not wa_phone) and visible_reply:
+    tg_send_text(chat_id, visible_reply)
 
   return 'OK', 200
 
@@ -484,7 +484,3 @@ init_db()
 if __name__ == '__main__':
   port = int(os.environ.get('PORT', 5000))
   app.run(host='0.0.0.0', port=port)
-
-if __name__ == "__main__":
-    port = int(clean_env(os.getenv("PORT"), "5000") or "5000")
-    app.run(host="0.0.0.0", port=port)
