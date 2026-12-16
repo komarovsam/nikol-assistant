@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from flask import Flask, jsonify, request
 from google import genai
@@ -13,21 +14,26 @@ import requests
 app = Flask(__name__)
 
 # ==========================================
-# 1. НАСТРОЙКИ ИЗ ОКРУЖЕНИЯ (ПОДДЕРЖКА ВАШИХ ИМЁН В RENDER)
+# 1. НАСТРОЙКИ (НОВЫЙ ТОКЕН ВШИТ + ПОДДЕРЖКА ENV)
 # ==========================================
-# Основной бот (Сэм)
-MAIN_TG_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
-# Отдельный бот-агент для сводок и управления WhatsApp
-AGENT_TG_TOKEN = os.environ.get('TG_AGENT_TOKEN', '').strip()
+DEFAULT_NEW_TOKEN = '9105804705:AAFLNy78kzhg4DIc7x20oT1mE05x-gsb1RI'
+PUBLIC_BASE_URL = os.environ.get(
+    'RENDER_EXTERNAL_URL', 'https://nikol-assistant.onrender.com'
+).strip().rstrip('/')
 
-# Ваш числовой Telegram ID (подхватывает оба варианта названия переменной)
+MAIN_TG_TOKEN = (
+    os.environ.get('TELEGRAM_BOT_TOKEN') or DEFAULT_NEW_TOKEN
+).strip()
+AGENT_TG_TOKEN = (
+    os.environ.get('TG_AGENT_TOKEN') or DEFAULT_NEW_TOKEN
+).strip()
+
 ALLOWED_TG_ID = (
     os.environ.get('TELEGRAM_ALLOWED_USER_ID')
     or os.environ.get('ALLOWED_TELEGRAM_USER_ID')
     or ''
 ).strip()
 
-# Ключ и модели Gemini
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 TEXT_MODEL = (
     os.environ.get('GEMINI_MODEL')
@@ -38,7 +44,6 @@ IMAGE_MODEL = os.environ.get(
     'GEMINI_IMAGE_MODEL', 'gemini-2.5-flash-image'
 ).strip()
 
-# Узел WhatsApp (Green-API — подхватывает ваши GREEN_API_* и WHATSAPP_*)
 WA_INSTANCE_ID = (
     os.environ.get('GREEN_API_ID_INSTANCE')
     or os.environ.get('WHATSAPP_INSTANCE_ID')
@@ -50,11 +55,13 @@ WA_API_TOKEN = (
     or ''
 ).strip()
 
+
 def _default_green_api_url(instance_id):
   if not instance_id:
     return 'https://api.green-api.com'
   prefix = instance_id[:4]
   return f'https://{prefix}.api.greenapi.com'
+
 
 WA_API_URL = (
     os.environ.get('GREEN_API_URL')
@@ -72,7 +79,7 @@ DB_PATH = os.environ.get('DB_PATH', 'nikol_hub.db')
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Семёна (Семёна Викторовича). Твоя голова работает исключительно через Telegram: Семён даёт тебе задачи текстом или голосом, а ты исполняешь их, в том числе можешь отправлять сообщения, картинки и вести контакты в WhatsApp.
+MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Семёна (Семёна Викторовича). Твоя голова работает исключительно через Telegram: Семён даёт тебе задачи текстом или голосом, а ты исполняешь их, в том числе можешь отправлять сообщения, картинки, следить за входящими и вести контакты в WhatsApp.
 
 Как общаться:
 - пиши максимально живо, как живой человек в переписке, без сухости, канцеляризмов и занудной орфографии;
@@ -86,7 +93,8 @@ MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Сем�
 Правила для WA_ACTION:
 - если картинку рисовать не нужно — "image_prompt": "";
 - если нужно только сгенерировать картинку для Семёна в Telegram — "phone": "", "image_prompt": "описание";
-- если нужно отправить картинку в WhatsApp — укажи "phone", "image_prompt" и при необходимости подпись в "text".
+- если нужно отправить картинку в WhatsApp — укажи "phone", "image_prompt" и при необходимости подпись в "text";
+- для отправки в WhatsApp можно брать номер или chat_id из сохранённых контактов или из последних входящих сообщений WhatsApp.
 """
 
 
@@ -168,34 +176,6 @@ def save_contact(alias, phone):
   return True
 
 
-def build_main_prompt(user_id, new_user_text):
-  conn = sqlite3.connect(DB_PATH)
-  cur = conn.cursor()
-  cur.execute(
-      'SELECT role, content FROM main_messages WHERE user_id = ? ORDER BY id'
-      ' DESC LIMIT 20',
-      (str(user_id),),
-  )
-  rows = cur.fetchall()
-  conn.close()
-  rows.reverse()
-
-  contacts = get_all_contacts()
-  contacts_line = 'Сохранённые контакты WhatsApp: ' + (
-      ', '.join(f'{name}: {phone}' for name, phone in contacts.items())
-      if contacts
-      else 'пока нет'
-  )
-
-  lines = [contacts_line, '', 'История переписки:']
-  for role, content in rows:
-    who = 'Семён' if role == 'user' else 'Сэм'
-    lines.append(f'{who}: {content}')
-  lines.append(f'Семён: {new_user_text}')
-  lines.append('Сэм:')
-  return '\n'.join(lines)
-
-
 def log_wa_event(chat_id, sender_name, phone, text):
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
@@ -220,6 +200,43 @@ def get_recent_wa_events(limit=15):
   conn.close()
   rows.reverse()
   return rows
+
+
+def build_main_prompt(user_id, new_user_text):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'SELECT role, content FROM main_messages WHERE user_id = ? ORDER BY id'
+      ' DESC LIMIT 20',
+      (str(user_id),),
+  )
+  rows = cur.fetchall()
+  conn.close()
+  rows.reverse()
+
+  contacts = get_all_contacts()
+  contacts_line = 'Сохранённые контакты WhatsApp: ' + (
+      ', '.join(f'{name}: {phone}' for name, phone in contacts.items())
+      if contacts
+      else 'пока нет'
+  )
+
+  recent_wa = get_recent_wa_events(limit=10)
+  wa_line = 'Последние входящие в WhatsApp: ' + (
+      '; '.join(
+          f'{r[1]} ({r[2] or r[0]}): «{r[3]}»' for r in recent_wa
+      )
+      if recent_wa
+      else 'пока нет'
+  )
+
+  lines = [contacts_line, wa_line, '', 'История переписки:']
+  for role, content in rows:
+    who = 'Семён' if role == 'user' else 'Сэм'
+    lines.append(f'{who}: {content}')
+  lines.append(f'Семён: {new_user_text}')
+  lines.append('Сэм:')
+  return '\n'.join(lines)
 
 
 def save_agent_msg(role, content):
@@ -249,7 +266,7 @@ def get_agent_history(limit=12):
 
 
 # ==========================================
-# 3. УТИЛИТЫ TELEGRAM (ДЛЯ ОБОИХ БОТОВ)
+# 3. УТИЛИТЫ TELEGRAM + АВТОВЕБХУК
 # ==========================================
 def tg_typing(token, chat_id, action='typing'):
   if not token or not chat_id:
@@ -309,6 +326,28 @@ def tg_download_voice(token, file_id):
   except Exception as e:
     print(f'[TG voice download error] {e}')
     return None
+
+
+def register_webhooks():
+  time.sleep(2)
+  if not PUBLIC_BASE_URL:
+    return
+  targets = []
+  if MAIN_TG_TOKEN:
+    targets.append((MAIN_TG_TOKEN, f'{PUBLIC_BASE_URL}/telegram-webhook'))
+  if AGENT_TG_TOKEN and AGENT_TG_TOKEN != MAIN_TG_TOKEN:
+    targets.append((AGENT_TG_TOKEN, f'{PUBLIC_BASE_URL}/wa-agent-webhook'))
+
+  for token, hook_url in targets:
+    try:
+      r = requests.get(
+          f'https://api.telegram.org/bot{token}/setWebhook',
+          params={'url': hook_url},
+          timeout=10,
+      )
+      print(f'[setWebhook -> {hook_url}] {r.text}')
+    except Exception as e:
+      print(f'[setWebhook error] {e}')
 
 
 # ==========================================
@@ -573,7 +612,6 @@ def health():
   })
 
 
-# 1) Вебхук основного бота Сэма (/telegram-webhook)
 @app.route('/telegram-webhook', methods=['POST'])
 def main_telegram_webhook():
   data = request.get_json(silent=True) or {}
@@ -685,7 +723,6 @@ def main_telegram_webhook():
   return 'OK', 200
 
 
-# 2) Вебхук второго бота-агента WhatsApp в Telegram (/wa-agent-webhook)
 @app.route('/wa-agent-webhook', methods=['POST'])
 def wa_agent_telegram_webhook():
   data = request.get_json(silent=True) or {}
@@ -723,13 +760,11 @@ def wa_agent_telegram_webhook():
   return 'OK', 200
 
 
-# 3) Вебхук входящих событий из WhatsApp (/whatsapp/webhook)
 @app.route('/whatsapp/webhook', methods=['POST'])
 def whatsapp_webhook():
   payload = request.get_json(silent=True) or {}
   webhook_type = payload.get('typeWebhook', '')
 
-  # Реагируем только на входящие сообщения (игнорируем свои исходящие и статусы)
   if webhook_type != 'incomingMessageReceived':
     return 'OK', 200
 
@@ -768,6 +803,7 @@ def whatsapp_webhook():
 
 
 init_db()
+threading.Thread(target=register_webhooks, daemon=True).start()
 
 if __name__ == '__main__':
   app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
