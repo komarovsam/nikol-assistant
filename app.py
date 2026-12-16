@@ -13,28 +13,60 @@ import requests
 app = Flask(__name__)
 
 # ==========================================
-# 1. НАСТРОЙКИ ИЗ ОКРУЖЕНИЯ (БЕЗ СЕКРЕТОВ В КОДЕ)
+# 1. НАСТРОЙКИ ИЗ ОКРУЖЕНИЯ (ПОДДЕРЖКА ВАШИХ ИМЁН В RENDER)
 # ==========================================
 # Основной бот (Сэм)
 MAIN_TG_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
 # Отдельный бот-агент для сводок и управления WhatsApp
 AGENT_TG_TOKEN = os.environ.get('TG_AGENT_TOKEN', '').strip()
 
-# Ваш числовой Telegram ID (защита для обоих ботов)
-ALLOWED_TG_ID = os.environ.get('ALLOWED_TELEGRAM_USER_ID', '').strip()
+# Ваш числовой Telegram ID (подхватывает оба варианта названия переменной)
+ALLOWED_TG_ID = (
+    os.environ.get('TELEGRAM_ALLOWED_USER_ID')
+    or os.environ.get('ALLOWED_TELEGRAM_USER_ID')
+    or ''
+).strip()
 
 # Ключ и модели Gemini
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
-TEXT_MODEL = os.environ.get('GEMINI_TEXT_MODEL', 'gemini-2.5-flash').strip()
+TEXT_MODEL = (
+    os.environ.get('GEMINI_MODEL')
+    or os.environ.get('GEMINI_TEXT_MODEL')
+    or 'gemini-2.5-flash'
+).strip()
 IMAGE_MODEL = os.environ.get(
     'GEMINI_IMAGE_MODEL', 'gemini-2.5-flash-image'
 ).strip()
 
-# Узел WhatsApp (Green-API)
-WA_API_URL = os.environ.get('WHATSAPP_API_URL', '').strip().rstrip('/')
-WA_MEDIA_URL = os.environ.get('WHATSAPP_MEDIA_URL', '').strip().rstrip('/')
-WA_INSTANCE_ID = os.environ.get('WHATSAPP_INSTANCE_ID', '').strip()
-WA_API_TOKEN = os.environ.get('WHATSAPP_API_TOKEN', '').strip()
+# Узел WhatsApp (Green-API — подхватывает ваши GREEN_API_* и WHATSAPP_*)
+WA_INSTANCE_ID = (
+    os.environ.get('GREEN_API_ID_INSTANCE')
+    or os.environ.get('WHATSAPP_INSTANCE_ID')
+    or ''
+).strip()
+WA_API_TOKEN = (
+    os.environ.get('GREEN_API_TOKEN_INSTANCE')
+    or os.environ.get('WHATSAPP_API_TOKEN')
+    or ''
+).strip()
+
+def _default_green_api_url(instance_id):
+  if not instance_id:
+    return 'https://api.green-api.com'
+  prefix = instance_id[:4]
+  return f'https://{prefix}.api.greenapi.com'
+
+WA_API_URL = (
+    os.environ.get('GREEN_API_URL')
+    or os.environ.get('WHATSAPP_API_URL')
+    or _default_green_api_url(WA_INSTANCE_ID)
+).strip().rstrip('/')
+
+WA_MEDIA_URL = (
+    os.environ.get('GREEN_API_MEDIA_URL')
+    or os.environ.get('WHATSAPP_MEDIA_URL')
+    or WA_API_URL
+).strip().rstrip('/')
 
 DB_PATH = os.environ.get('DB_PATH', 'nikol_hub.db')
 
@@ -64,7 +96,6 @@ MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Сем�
 def init_db():
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
-  # История основного бота Сэма
   cur.execute('''
         CREATE TABLE IF NOT EXISTS main_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,14 +104,12 @@ def init_db():
             content TEXT
         )
     ''')
-  # Справочник контактов WhatsApp
   cur.execute('''
         CREATE TABLE IF NOT EXISTS wa_contacts (
             alias TEXT PRIMARY KEY,
             phone TEXT NOT NULL
         )
     ''')
-  # Лог входящих событий WhatsApp для агента-наблюдателя
   cur.execute('''
         CREATE TABLE IF NOT EXISTS wa_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,7 +120,6 @@ def init_db():
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     ''')
-  # История диалога в боте-агенте WhatsApp
   cur.execute('''
         CREATE TABLE IF NOT EXISTS agent_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -365,8 +393,8 @@ def wa_send(target, text='', img_bytes=None, caption=''):
   if not api_base:
     return (
         False,
-        'узел WhatsApp не настроен (проверь WHATSAPP_API_URL / INSTANCE_ID /'
-        ' API_TOKEN)',
+        'узел WhatsApp не настроен (проверь GREEN_API_ID_INSTANCE /'
+        ' GREEN_API_TOKEN_INSTANCE)',
     )
 
   typing_ms = int(min(max(len(text or caption or '') * 45, 2000), 9000))
@@ -536,6 +564,7 @@ def health():
   return jsonify({
       'status': 'ok',
       'engine': 'gemini',
+      'model': TEXT_MODEL,
       'main_bot_sam_ready': bool(MAIN_TG_TOKEN),
       'wa_agent_bot_ready': bool(AGENT_TG_TOKEN),
       'gemini_key_set': bool(GEMINI_API_KEY),
