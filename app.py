@@ -588,24 +588,24 @@ def wa_send_message(target_chat_id, text):
         cid = f"{digits}@c.us"
 
     base = f"{GREEN_API_HOST}/waInstance{GREEN_API_ID_INSTANCE}"
-    typing_ms = int(min(max(len(text) * 40, 1500), 6000))
+    typing_ms = int(min(max(len(text) * 25, 800), 2500))
 
     try:
         requests.post(
             f"{base}/sendTyping/{GREEN_API_TOKEN_INSTANCE}",
             json={"chatId": cid, "typingTime": typing_ms, "typingType": "text"},
-            timeout=6,
+            timeout=4,
         )
     except Exception:
         pass
 
-    time.sleep(min(typing_ms / 1000.0, 2.0))
+    time.sleep(min(typing_ms / 1000.0, 1.0))
 
     try:
         r = requests.post(
             f"{base}/sendMessage/{GREEN_API_TOKEN_INSTANCE}",
             json={"chatId": cid, "message": text},
-            timeout=15,
+            timeout=12,
         )
         if r.ok:
             return True, f"отправлено в {cid}"
@@ -836,10 +836,16 @@ def process_generated_tags(token, chat_id, raw_text):
     for raw_json in send_matches:
         try:
             cmd = json.loads(raw_json)
-            ok, status = wa_send_message(cmd.get("chat_id", ""), cmd.get("text", ""))
-            wa_statuses.append(f"WhatsApp: {status}")
+            target = str(cmd.get("chat_id", "")).strip()
+            msg_to_send = str(cmd.get("text", "")).strip()
+            ok, status = wa_send_message(target, msg_to_send)
+            if ok and msg_to_send:
+                cid_log = target if "@" in target else f"{re.sub(r'\\D', '', target)}@c.us"
+                phone_log = re.sub(r"\D", "", cid_log.split("@")[0])
+                log_wa_event(cid_log, "Николь", phone_log, msg_to_send)
+            wa_statuses.append(f"Николь (WhatsApp): {status}")
         except Exception as e:
-            wa_statuses.append(f"WhatsApp ошибка команды: {e}")
+            wa_statuses.append(f"Николь (WhatsApp) ошибка команды: {e}")
 
     final_msg = clean_text
     if wa_statuses:
@@ -1241,9 +1247,16 @@ def whatsapp_webhook():
     sender_data = payload.get("senderData") or {}
     msg_data = payload.get("messageData") or {}
 
+    if sender_data.get("fromMe") is True:
+        return "OK", 200
+
     chat_id = str(sender_data.get("chatId", "")).strip()
     sender_name = str(sender_data.get("senderName") or sender_data.get("sender") or "Неизвестный").strip()
     phone = re.sub(r"\D", "", str(sender_data.get("sender", "")))
+
+    # Защита от зацикливания, если вебхук вернул собственное сообщение от Николь
+    if sender_name.lower() in ("николь", "nicole"):
+        return "OK", 200
 
     type_msg = msg_data.get("typeMessage", "")
     text = ""
@@ -1257,6 +1270,11 @@ def whatsapp_webhook():
     if not text or not chat_id:
         return "OK", 200
 
+    # Защита от дубликата одного и того же входящего сообщения
+    recent_same = get_chat_wa_history(chat_id, limit=1)
+    if recent_same and recent_same[-1][0] == sender_name and recent_same[-1][1] == text:
+        return "OK", 200
+
     is_group = chat_id.endswith("@g.us")
     read_groups = get_setting("wa_read_groups", "off") == "on"
 
@@ -1268,7 +1286,6 @@ def whatsapp_webhook():
 
     token = get_tg_token()
     allowed_id = get_setting("allowed_user_id", os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").strip())
-    wa_mode = get_setting("wa_mode", "approve")
     wa_style = get_setting("wa_style", "вежливый, деловой, живой")
     facts = get_all_knowledge()
     facts_block = "\n".join(f"- {f[1]}" for f in facts) if facts else "- Специальных правил пока нет"
@@ -1289,7 +1306,7 @@ def whatsapp_webhook():
             )
             try:
                 g_resp = client.models.generate_content(
-                    model=TEXT_MODEL,
+                    model="gemini-2.5-flash",
                     contents=grp_prompt,
                     config=types.GenerateContentConfig(
                         system_instruction=build_system_instruction(),
@@ -1311,6 +1328,7 @@ def whatsapp_webhook():
     nicole_reply = ""
     needs_owner_help = False
     raw_ai = ""
+    fast_model = "gemini-2.5-flash"
 
     if client:
         nicole_prompt = (
@@ -1330,7 +1348,7 @@ def whatsapp_webhook():
         )
         try:
             ai_resp = client.models.generate_content(
-                model=TEXT_MODEL,
+                model=fast_model,
                 contents=nicole_prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=build_system_instruction(),
@@ -1359,35 +1377,40 @@ def whatsapp_webhook():
             raw_clean,
             flags=re.DOTALL,
         )
-        nicole_reply = (m_nicole.group(1) if m_nicole else raw_clean).strip()
+        nicole_reply = m_nicole.group(1).strip() if m_nicole else ""
         ai_summary = (m_sum.group(1) if m_sum else raw_clean).strip()
     else:
-        nicole_reply = "Здравствуйте! Я Николь, помощница Семёна Викторовича, передам ваше сообщение."
+        nicole_reply = ""
         ai_summary = f"Новое сообщение в WhatsApp от {sender_name}: {text}"
         needs_owner_help = True
 
+    clean_for_tg = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
+    clean_wa_reply = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
+    wa_ok = False
+    wa_status = "ответ не сформирован"
+    if clean_wa_reply:
+        wa_ok, wa_status = wa_send_message(chat_id, clean_wa_reply[:1500])
+        if wa_ok:
+            log_wa_event(chat_id, "Николь", phone, clean_wa_reply[:1500])
+
     if token and allowed_id:
-        clean_for_tg = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
-        clean_wa_reply = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
-        wa_ok = False
-        wa_status = "нет текста для отправки"
-        if clean_wa_reply:
-            wa_ok, wa_status = wa_send_message(chat_id, clean_wa_reply[:1500])
-
-        delivery_line = (
-            f"✅ Ответ в WhatsApp отправлен: «{clean_wa_reply[:400]}»"
-            if wa_ok
-            else f"❌ В WhatsApp НЕ отправлено ({wa_status})"
-        )
-
-        tg_send_text(
-            token,
-            allowed_id,
-            f"📩 WhatsApp | {sender_name} ({phone})\n"
-            f"Текст: {text}\n"
-            f"{delivery_line}\n"
-            f"{clean_for_tg}",
-        )
+        if not wa_ok:
+            tg_send_text(
+                token,
+                allowed_id,
+                f"📩 WhatsApp | {sender_name} ({phone})\n"
+                f"Текст: {text}\n"
+                f"❌ Не удалось отправить ответ в WhatsApp ({wa_status})\n"
+                f"{clean_for_tg}",
+            )
+        else:
+            tg_send_text(
+                token,
+                allowed_id,
+                f"📩 WhatsApp | {sender_name} ({phone})\n"
+                f"Текст: {text}\n"
+                f"{clean_for_tg}",
+            )
         if "[GEN_IMAGE:" in raw_ai:
             process_generated_tags(token, allowed_id, raw_ai)
 
