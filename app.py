@@ -28,13 +28,15 @@ GREEN_API_HOST = os.environ.get("GREEN_API_HOST", "https://api.green-api.com").s
 if GREEN_API_HOST and not GREEN_API_HOST.startswith("http"):
     GREEN_API_HOST = f"https://{GREEN_API_HOST}"
 
+ESC_TG_TOKEN = os.environ.get("TG_AGENT_TOKEN", "").strip()
+ESC_TG_USER_ID = os.environ.get("ALLOWED_TELEGRAM_USER_ID", "").strip()
+
 DB_PATH = os.environ.get("DB_PATH", "assistant.db").strip()
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 def get_current_dt_str():
-    """Возвращает текущие дату, день недели и время по настроенному часовому поясу."""
     try:
         tz = ZoneInfo(TIMEZONE_NAME)
         now = datetime.now(tz)
@@ -147,6 +149,7 @@ def init_db():
     cur.execute(
         "INSERT OR IGNORE INTO settings (key, value) VALUES ('wa_style', 'вежливый, деловой, живой')"
     )
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('wa_read_groups', 'off')")
 
     conn.commit()
     conn.close()
@@ -269,7 +272,6 @@ def upsert_contact(name, phone, chat_id=""):
 
 
 def parse_and_import_contacts(raw_text):
-    """Импортирует контакты из текста или формата vCard (.vcf)."""
     if not raw_text:
         return 0
     imported = 0
@@ -283,35 +285,59 @@ def parse_and_import_contacts(raw_text):
             tel_match = re.search(r"^TEL[^:]*:(.+)$", card, flags=re.MULTILINE | re.IGNORECASE)
             if tel_match:
                 cname = (fn_match.group(1) if fn_match else "Контакт").strip()
-                cphone = tel_match.group(1).strip()
+                cphone = re.sub(r"\D", "", tel_match.group(1))
                 if upsert_contact(cname, cphone):
                     imported += 1
         return imported
 
     for line in raw_text.splitlines():
-        line_clean = line.strip()
-        if not line_clean:
+        s = line.strip()
+        if not s:
             continue
-        phone_match = re.search(r"(\+?\d[\d\s\-()]{6,}\d)", line_clean)
-        if not phone_match:
+        phones = re.findall(r"(?:\+?\d[\d\-\s\(\)]{6,}\d)", s)
+        if not phones:
             continue
-        raw_phone = phone_match.group(1)
-        name_part = line_clean.replace(raw_phone, "").strip(" :-–—|,\t")
-        if not name_part:
-            name_part = f"Контакт {re.sub(r'\\D', '', raw_phone)[-4:]}"
-        if upsert_contact(name_part, raw_phone):
+        raw_phone = phones[-1]
+        digits = re.sub(r"\D", "", raw_phone)
+        if len(digits) < 7:
+            continue
+        name_part = s.replace(raw_phone, " ")
+        name_part = re.sub(r"[\|\-;:,]+", " ", name_part)
+        name_part = re.sub(r"\s+", " ", name_part).strip() or "Контакт"
+        if upsert_contact(name_part, digits):
             imported += 1
 
     return imported
 
 
-def get_contacts_list(limit=50):
+def get_contacts_list(limit=100):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT id, name, phone, chat_id FROM contacts ORDER BY name ASC LIMIT ?", (limit,))
+    cur.execute("SELECT id, name, phone, chat_id FROM contacts ORDER BY id DESC LIMIT ?", (limit,))
     rows = cur.fetchall()
     conn.close()
     return rows
+
+
+def sync_recent_wa_contacts(limit=100):
+    if not wa_is_configured():
+        return 0
+    base = f"{GREEN_API_HOST}/waInstance{GREEN_API_ID_INSTANCE}"
+    synced = 0
+    try:
+        r = requests.get(f"{base}/getChats/{GREEN_API_TOKEN_INSTANCE}", timeout=12)
+        if r.ok and isinstance(r.json(), list):
+            for chat in r.json()[:limit]:
+                cid = str(chat.get("id") or chat.get("chatId") or "").strip()
+                if not cid or cid.endswith("@g.us"):
+                    continue
+                cname = str(chat.get("name") or chat.get("contactName") or cid.split("@")[0]).strip()
+                digits = re.sub(r"\D", "", cid.split("@")[0])
+                if len(digits) >= 7 and upsert_contact(cname, digits, cid):
+                    synced += 1
+    except Exception as e:
+        print(f"[WA getChats sync error] {e}")
+    return synced
 
 
 def add_finance_tx(tx_type, amount, comment=""):
@@ -333,30 +359,51 @@ def get_finance_summary():
     cur.execute("SELECT COALESCE(SUM(amount), 0) FROM finances WHERE tx_type = 'expense'")
     expense = float(cur.fetchone()[0] or 0)
     cur.execute(
-        "SELECT tx_type, amount, comment, created_at FROM finances ORDER BY id DESC LIMIT 10"
+        "SELECT tx_type, amount, comment, created_at FROM finances ORDER BY id DESC LIMIT 8"
     )
     recent = cur.fetchall()
     conn.close()
     return income, expense, income - expense, recent
 
 
-def log_wa_event(chat_id, sender_name, phone, message_text):
+def log_wa_event(chat_id, sender_name, phone, text):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO wa_events (chat_id, sender_name, phone, message_text) VALUES (?, ?, ?, ?)",
-        (chat_id, sender_name, phone, message_text),
+        (chat_id, sender_name, phone, text),
     )
     conn.commit()
     conn.close()
 
 
-def get_recent_wa_events(limit=12):
+def get_recent_wa_events(limit=12, groups_only=False):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    if groups_only:
+        cur.execute(
+            "SELECT chat_id, sender_name, phone, message_text, created_at FROM wa_events "
+            "WHERE chat_id LIKE '%@g.us' ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+    else:
+        cur.execute(
+            "SELECT chat_id, sender_name, phone, message_text, created_at FROM wa_events ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+    rows = cur.fetchall()
+    conn.close()
+    rows.reverse()
+    return rows
+
+
+def get_chat_wa_history(chat_id, limit=8):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "SELECT chat_id, sender_name, phone, message_text, created_at FROM wa_events ORDER BY id DESC LIMIT ?",
-        (limit,),
+        "SELECT sender_name, message_text, created_at FROM wa_events "
+        "WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+        (str(chat_id), limit),
     )
     rows = cur.fetchall()
     conn.close()
@@ -419,6 +466,20 @@ def tg_send_text(token, chat_id, text, reply_markup=None):
         )
     except Exception as e:
         print(f"[TG sendMessage error] {e}")
+
+
+def notify_owner_escalation(main_token, main_user_id, text):
+    target_token = ESC_TG_TOKEN or main_token
+    target_chat = ESC_TG_USER_ID or main_user_id
+    if target_token and target_chat and text:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{target_token}/sendMessage",
+                json={"chat_id": target_chat, "text": str(text)[:4000]},
+                timeout=15,
+            )
+        except Exception as e:
+            print(f"[Escalation TG send error] {e}")
 
 
 def tg_send_photo_bytes(token, chat_id, img_bytes, caption=""):
@@ -577,7 +638,6 @@ def generate_image_bytes(prompt_text):
 
 
 def parse_finance_in_context(text, forced_type=None):
-    """Определяет сумму, тип (income/expense) и комментарий из свободной фразы."""
     if not text:
         return None
 
@@ -663,7 +723,7 @@ def build_system_instruction():
     wa_style = get_setting("wa_style", "вежливый, деловой, живой")
     facts = get_all_knowledge()
     facts_block = "\n".join(f"- {f[1]}" for f in facts) if facts else "- Специальных правил пока нет"
-    contacts = get_contacts_list(limit=40)
+    contacts = get_contacts_list(limit=100)
     contacts_block = (
         "\n".join(f"- {c[1]}: {c[2]} ({c[3]})" for c in contacts)
         if contacts
@@ -677,15 +737,16 @@ def build_system_instruction():
 Твои возможности и задачи:
 1. Отвечать на любые вопросы, рассуждать, писать тексты и код, считать, планировать и разбираться в сложных задачах.
 2. На вопросы о текущей/завтрашней дате или дне недели отвечать точно исходя из {current_dt}, а для актуальных фактов, новостей и любой информации из сети использовать встроенный поиск Google.
-3. Если просят нарисовать, сгенерировать или сделать картинку/изображение — добавлять в конец ответа тег:
+3. Понимать контекст связей и ролей контактов (например, если в памяти или переписке указано, кто жена, коллега, друг или клиент — учитывать это при запросах вроде «напиши моей жене»).
+4. Если просят нарисовать, сгенерировать или сделать картинку/изображение — добавлять в конец ответа тег:
    [GEN_IMAGE: подробное описание картинки]
-4. Если Семён просит отправить сообщение кому-то в WhatsApp (по имени из контактов или по номеру), генерировать живой текст в текущем стиле общения ({wa_style}) и добавлять в конец ответа тег:
+5. Если Семён просит отправить сообщение кому-то в WhatsApp (по имени, роли из контекста или по номеру), генерировать живой текст в текущем стиле общения ({wa_style}) и добавлять в конец ответа тег:
    [SEND_WA: {{"chat_id": "77001234567@c.us", "text": "текст сообщения"}}]
 
 Обучаемая память и правила Сэма:
 {facts_block}
 
-Известные контакты:
+Известные контакты (до 100 последних):
 {contacts_block}
 
 Текущий режим WhatsApp-агента: {wa_mode} (approve = предлагать/спрашивать одобрение, auto = отвечать автоматически).
@@ -795,12 +856,15 @@ def show_finances(token, chat_id):
 
 
 def show_contacts(token, chat_id):
-    contacts = get_contacts_list(limit=30)
+    synced = sync_recent_wa_contacts(limit=100)
+    contacts = get_contacts_list(limit=100)
     lines = [f"{idx}. {c[1]} — `{c[2]}`" for idx, c in enumerate(contacts, 1)]
-    block = "\n".join(lines) if lines else "Пока контактов нет."
+    block = "\n".join(lines[:40]) if lines else "Пока контактов нет."
+    extra = f"\n…и ещё {len(lines) - 40} контактов" if len(lines) > 40 else ""
+    sync_note = f"\n🔄 Синхронизировано из WhatsApp: {synced}" if synced else ""
     msg = (
-        f"📒 *Контакты ({len(contacts)})*\n\n"
-        f"{block}\n\n"
+        f"📒 *Контакты ({len(contacts)})*{sync_note}\n\n"
+        f"{block}{extra}\n\n"
         f"Чтобы добавить контакты, отправьте список (по одному на строку, например `Алексей 77001234567`) "
         f"или `.vcf`-файл, либо напишите:\n"
         f"`/add_contact Имя 77001234567`"
@@ -884,6 +948,49 @@ def handle_tg_update(token, update):
         return
 
     low = user_text.lower().strip()
+
+    # Управление чтением групп WhatsApp по фразам и командам
+    if low in ("читай группы", "включи группы", "/wa_groups_on"):
+        set_setting("wa_read_groups", "on")
+        tg_send_text(
+            token,
+            chat_id,
+            "👥 Включил чтение и анализ групп WhatsApp. Теперь буду следить за группами и присылать краткие сводки.",
+        )
+        return
+    if low in ("не читай группы", "выключи группы", "хватит читать группы", "/wa_groups_off"):
+        set_setting("wa_read_groups", "off")
+        tg_send_text(
+            token,
+            chat_id,
+            "🔇 Выключил чтение групп WhatsApp. Сообщения из групп больше не анализирую и не присылаю.",
+        )
+        return
+    if low in ("сводка по группам", "что в группах", "анализ групп"):
+        grp_events = get_recent_wa_events(limit=25, groups_only=True)
+        if not grp_events:
+            tg_send_text(token, chat_id, "👥 В базе пока нет сохранённых сообщений из групп WhatsApp.")
+            return
+        if client:
+            grp_text = "\n".join(
+                f"[{e[4]}] ({e[0]}) {e[1]}: {e[3]}" for e in grp_events
+            )
+            try:
+                s_resp = client.models.generate_content(
+                    model=TEXT_MODEL,
+                    contents=(
+                        "Проанализируй сообщения из групп WhatsApp и дай краткую, понятную сводку для Семёна Викторовича "
+                        "(основные темы, важные договорённости, вопросы или задачи):\n\n" + grp_text
+                    ),
+                    config=types.GenerateContentConfig(
+                        system_instruction=build_system_instruction(),
+                        temperature=0.5,
+                    ),
+                )
+                tg_send_text(token, chat_id, f"👥 *Краткий анализ групп WhatsApp:*\n\n{(s_resp.text or '').strip()}")
+            except Exception as e:
+                tg_send_text(token, chat_id, f"⚠️ Не удалось сделать анализ групп: {e}")
+        return
 
     # Быстрые кнопки кабинета
     if low in ("/start", "/menu", "меню"):
@@ -979,67 +1086,77 @@ def handle_tg_update(token, update):
         )
         return
 
-    # Основной ИИ-ответ с Google Search, генерацией картинок и командами WhatsApp
+    # Состояния пользователя (например, ввод контактов или финансов)
+    mode, _ = get_user_state(user_id)
+    if mode == "awaiting_contact":
+        cnt = parse_and_import_contacts(user_text)
+        set_user_state(user_id, "", "")
+        tg_send_text(token, chat_id, f"📒 Добавлено/обновлено контактов: {cnt}")
+        return
+    if mode in ("awaiting_income", "awaiting_expense"):
+        f_type = "income" if mode == "awaiting_income" else "expense"
+        parsed = parse_finance_in_context(user_text, forced_type=f_type)
+        set_user_state(user_id, "", "")
+        if parsed:
+            tx_type, amount, comment = parsed
+            add_finance_tx(tx_type, amount, comment)
+            lbl = "доход" if tx_type == "income" else "расход"
+            sign = "+" if tx_type == "income" else "-"
+            tg_send_text(
+                token,
+                chat_id,
+                f"💰 Записал {lbl}: {sign}{amount:g}" + (f" ({comment})" if comment else ""),
+            )
+        else:
+            tg_send_text(token, chat_id, "Не удалось распознать сумму. Пример: 15000 заказ")
+        return
+
+    # Основной ответ ИИ с Google Search, генерацией картинок и командами WhatsApp
     if not client:
         tg_send_text(token, chat_id, "⚠️ Не задан GEMINI_API_KEY в переменных окружения.")
         return
 
-    full_prompt = build_main_prompt(user_id, user_text)
     save_main_msg(user_id, "user", user_text)
-
     try:
         resp = client.models.generate_content(
             model=TEXT_MODEL,
-            contents=full_prompt,
+            contents=build_main_prompt(user_id, user_text),
             config=types.GenerateContentConfig(
                 system_instruction=build_system_instruction(),
                 tools=[{"google_search": {}}],
-                temperature=0.75,
+                temperature=0.7,
             ),
         )
-        raw_reply = resp.text or ""
-    except Exception:
-        try:
-            resp = client.models.generate_content(
-                model=TEXT_MODEL,
-                contents=full_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=build_system_instruction(),
-                    temperature=0.75,
-                ),
-            )
-            raw_reply = resp.text or ""
-        except Exception as e:
-            tg_send_text(token, chat_id, f"⚠️ Ошибка при обращении к Gemini: {e}")
-            return
+        ai_text = (resp.text or "").strip()
+    except Exception as e:
+        tg_send_text(token, chat_id, f"⚠️ Ошибка обращения к модели: {e}")
+        return
 
-    save_main_msg(user_id, "assistant", raw_reply)
-    process_generated_tags(token, chat_id, raw_reply)
+    save_main_msg(user_id, "assistant", ai_text)
+    process_generated_tags(token, chat_id, ai_text)
 
 
 # ==========================================
-# 7. WEBHOOK МАРШРУТЫ FLASK
+# 7. МАРШРУТЫ (WEBHOOKS)
 # ==========================================
 @app.route("/", methods=["GET"])
-def index():
-    return jsonify(
-        {
-            "status": "ok",
-            "assistant": "Sam",
-            "text_model": TEXT_MODEL,
-            "image_model": IMAGE_MODEL,
-            "current_time": get_current_dt_str(),
-            "gemini_configured": bool(client),
-            "green_api_configured": wa_is_configured(),
-        }
-    )
+def health():
+    return jsonify({
+        "status": "ok",
+        "assistant": "Sam & Nicole",
+        "text_model": TEXT_MODEL,
+        "image_model": IMAGE_MODEL,
+        "timezone": TIMEZONE_NAME,
+        "gemini_ready": bool(client),
+        "wa_ready": wa_is_configured(),
+        "wa_read_groups": get_setting("wa_read_groups", "off"),
+    })
 
 
 @app.route("/telegram-webhook", methods=["POST"])
-@app.route("/webhook", methods=["POST"])
 def telegram_webhook():
-    token = get_tg_token()
     update = request.get_json(silent=True) or {}
+    token = get_tg_token()
     try:
         handle_tg_update(token, update)
     except Exception as e:
@@ -1047,16 +1164,19 @@ def telegram_webhook():
     return "OK", 200
 
 
+@app.route("/whatsapp-webhook", methods=["POST"])
 @app.route("/whatsapp/webhook", methods=["POST"])
 def whatsapp_webhook():
     payload = request.get_json(silent=True) or {}
-    if payload.get("typeWebhook") != "incomingMessageReceived":
+    webhook_type = payload.get("typeWebhook", "")
+    if webhook_type != "incomingMessageReceived":
         return "OK", 200
 
     sender_data = payload.get("senderData") or {}
     msg_data = payload.get("messageData") or {}
-    chat_id = str(sender_data.get("chatId", ""))
-    sender_name = str(sender_data.get("senderName") or sender_data.get("sender") or "Контакт WA")
+
+    chat_id = str(sender_data.get("chatId", "")).strip()
+    sender_name = str(sender_data.get("senderName") or sender_data.get("sender") or "Неизвестный").strip()
     phone = re.sub(r"\D", "", str(sender_data.get("sender", "")))
 
     type_msg = msg_data.get("typeMessage", "")
@@ -1068,7 +1188,13 @@ def whatsapp_webhook():
     else:
         text = f"[вложение: {type_msg}]"
 
-    if not text:
+    if not text or not chat_id:
+        return "OK", 200
+
+    is_group = chat_id.endswith("@g.us")
+    read_groups = get_setting("wa_read_groups", "off") == "on"
+
+    if is_group and not read_groups:
         return "OK", 200
 
     upsert_contact(sender_name, phone, chat_id)
@@ -1078,45 +1204,128 @@ def whatsapp_webhook():
     allowed_id = get_setting("allowed_user_id", os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").strip())
     wa_mode = get_setting("wa_mode", "approve")
     wa_style = get_setting("wa_style", "вежливый, деловой, живой")
+    facts = get_all_knowledge()
+    facts_block = "\n".join(f"- {f[1]}" for f in facts) if facts else "- Специальных правил пока нет"
+    chat_hist = get_chat_wa_history(chat_id, limit=8)
+    chat_hist_block = (
+        "\n".join(f"[{h[2]}] {h[0]}: {h[1]}" for h in chat_hist)
+        if chat_hist
+        else "История этого чата пуста"
+    )
+
+    if is_group and read_groups:
+        if client and token and allowed_id:
+            grp_prompt = (
+                f"В группе WhatsApp ({chat_id}) новое сообщение от {sender_name} ({phone}):\n"
+                f"«{text}»\n\n"
+                f"Недавний контекст группы:\n{chat_hist_block}\n\n"
+                f"Дай краткий анализ того, что происходит в группе, выдели суть и важное для Семёна Викторовича."
+            )
+            try:
+                g_resp = client.models.generate_content(
+                    model=TEXT_MODEL,
+                    contents=grp_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=build_system_instruction(),
+                        temperature=0.5,
+                    ),
+                )
+                grp_summary = (g_resp.text or "").strip()
+            except Exception as e:
+                grp_summary = f"Новое в группе ({chat_id}) от {sender_name}: {text}\n(ошибка анализа: {e})"
+
+            tg_send_text(
+                token,
+                allowed_id,
+                f"👥 Группа WA ({chat_id}) | {sender_name}\nСообщение: {text}\n\n{grp_summary}",
+            )
+        return "OK", 200
+
+    ai_summary = ""
+    nicole_reply = ""
+    needs_owner_help = False
+    raw_ai = ""
 
     if client:
-        task_prompt = (
-            f"В WhatsApp пришло сообщение от {sender_name} ({phone}, {chat_id}):\n"
-            f"«{text}»\n\n"
-            f"Стиль ответов: {wa_style}.\n"
-            f"Если в сообщении есть задача (например, сделать картинку, найти информацию из Google или ответить по делу):\n"
-            f"1. Если нужна информация из Google — найди и дай точный ответ.\n"
-            f"2. Если просят картинку/изображение — добавь в конец тег [GEN_IMAGE: подробное описание картинки].\n"
-            f"3. Сформируй короткую выжимку и готовый проект ответа для WhatsApp."
+        nicole_prompt = (
+            f"Ты — Николь, помощница Семёна Викторовича в WhatsApp.\n"
+            f"Стиль общения: {wa_style}.\n"
+            f"База знаний и правил от Семёна:\n{facts_block}\n\n"
+            f"История переписки с {sender_name} ({chat_id}):\n{chat_hist_block}\n\n"
+            f"Новое входящее сообщение от {sender_name} ({phone}): «{text}».\n\n"
+            f"Правила работы:\n"
+            f"1. Если это первое/новое обращение в диалоге, вежливо представься как Николь, помощница Семёна Викторовича, и общайся в контексте.\n"
+            f"2. Если в сообщении есть задача (например, сделать картинку или найти информацию через Google), выполни её.\n"
+            f"3. Если для точного ответа не хватает фактов, полномочий или знаний из правил/контекста, честно сообщи собеседнику, что уточнишь у Семёна Викторовича, и в конце добавь тег [NEED_OWNER_HELP].\n"
+            f"4. Если нужна картинка, добавь в конец тег [GEN_IMAGE: подробное описание картинки].\n\n"
+            f"Сформируй ответ ровно в таком формате:\n"
+            f"ОТВЕТ_НИКОЛЬ: <текст ответа для собеседника в WhatsApp>\n"
+            f"ВЫЖИМКА_ДЛЯ_СЭМА: <короткая выжимка для Семёна>"
         )
         try:
             ai_resp = client.models.generate_content(
                 model=TEXT_MODEL,
-                contents=task_prompt,
+                contents=nicole_prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=build_system_instruction(),
                     tools=[{"google_search": {}}],
                     temperature=0.65,
                 ),
             )
-            ai_summary = (ai_resp.text or "").strip()
+            raw_ai = (ai_resp.text or "").strip()
         except Exception as e:
-            ai_summary = f"Новое сообщение в WhatsApp от {sender_name}: {text}\n(ошибка анализа: {e})"
+            raw_ai = (
+                f"ОТВЕТ_НИКОЛЬ: Здравствуйте! Я Николь, помощница Семёна Викторовича, "
+                f"уточню этот вопрос у него и вернусь с ответом.\n"
+                f"ВЫЖИМКА_ДЛЯ_СЭМА: Ошибка генерации ({e})"
+            )
+
+        needs_owner_help = "[NEED_OWNER_HELP]" in raw_ai
+        raw_clean = raw_ai.replace("[NEED_OWNER_HELP]", "").strip()
+
+        m_nicole = re.search(
+            r"ОТВЕТ_НИКОЛЬ:\s*(.*?)(?=\nВЫЖИМКА_ДЛЯ_СЭМА:|$)",
+            raw_clean,
+            flags=re.DOTALL,
+        )
+        m_sum = re.search(
+            r"ВЫЖИМКА_ДЛЯ_СЭМА:\s*(.*)",
+            raw_clean,
+            flags=re.DOTALL,
+        )
+        nicole_reply = (m_nicole.group(1) if m_nicole else raw_clean).strip()
+        ai_summary = (m_sum.group(1) if m_sum else raw_clean).strip()
     else:
+        nicole_reply = "Здравствуйте! Я Николь, помощница Семёна Викторовича, передам ваше сообщение."
         ai_summary = f"Новое сообщение в WhatsApp от {sender_name}: {text}"
+        needs_owner_help = True
 
     if token and allowed_id:
         clean_for_tg = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
+        clean_reply_preview = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
         tg_send_text(
             token,
             allowed_id,
-            f"📩 WhatsApp | {sender_name} ({phone})\nТекст: {text}\n\n{clean_for_tg}",
+            f"📩 WhatsApp | {sender_name} ({phone})\n"
+            f"Текст: {text}\n"
+            f"Николь (проект): {clean_reply_preview}\n\n"
+            f"{clean_for_tg}",
         )
-        if "[GEN_IMAGE:" in ai_summary:
-            process_generated_tags(token, allowed_id, ai_summary)
+        if "[GEN_IMAGE:" in raw_ai:
+            process_generated_tags(token, allowed_id, raw_ai)
 
-    if wa_mode == "auto" and client:
-        clean_auto = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
+    if needs_owner_help:
+        notify_owner_escalation(
+            token,
+            allowed_id,
+            f"❓ Николь нужна подсказка по WhatsApp!\n"
+            f"От кого: {sender_name} ({phone}, {chat_id})\n"
+            f"Сообщение: «{text}»\n\n"
+            f"Напишите здесь, что ответить или какое правило запомнить — и передайте через бота Сэму.",
+        )
+
+    if wa_mode == "auto" and not needs_owner_help:
+        clean_auto = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
         if clean_auto:
             wa_send_message(chat_id, clean_auto[:1500])
 
