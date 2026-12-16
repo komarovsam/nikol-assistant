@@ -14,12 +14,14 @@ import requests
 app = Flask(__name__)
 
 # ==========================================
-# 1. НАСТРОЙКИ (НОВЫЙ ТОКЕН ВШИТ + ПОДДЕРЖКА ENV)
+# 1. НАСТРОЙКИ И КЛЮЧИ
 # ==========================================
 DEFAULT_NEW_TOKEN = '9105804705:AAFLNy78kzhg4DIc7x20oT1mE05x-gsb1RI'
-PUBLIC_BASE_URL = os.environ.get(
-    'RENDER_EXTERNAL_URL', 'https://nikol-assistant.onrender.com'
-).strip().rstrip('/')
+PUBLIC_BASE_URL = (
+    os.environ.get('RENDER_EXTERNAL_URL', 'https://nikol-assistant.onrender.com')
+    .strip()
+    .rstrip('/')
+)
 
 MAIN_TG_TOKEN = (
     os.environ.get('TELEGRAM_BOT_TOKEN') or DEFAULT_NEW_TOKEN
@@ -59,8 +61,7 @@ WA_API_TOKEN = (
 def _default_green_api_url(instance_id):
   if not instance_id:
     return 'https://api.green-api.com'
-  prefix = instance_id[:4]
-  return f'https://{prefix}.api.greenapi.com'
+  return f'https://{instance_id[:4]}.api.greenapi.com'
 
 
 WA_API_URL = (
@@ -76,30 +77,25 @@ WA_MEDIA_URL = (
 ).strip().rstrip('/')
 
 DB_PATH = os.environ.get('DB_PATH', 'nikol_hub.db')
-
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Семёна (Семёна Викторовича). Твоя голова работает исключительно через Telegram: Семён даёт тебе задачи текстом или голосом, а ты исполняешь их, в том числе можешь отправлять сообщения, картинки, следить за входящими и вести контакты в WhatsApp.
+MAIN_SYSTEM_PROMPT = """Ты — Сэм, личный ассистент Семёна Викторовича и управляющий центром связи в Telegram.
+Семён управляет тобой через кнопки кабинета, текстом или голосовыми.
 
-Как общаться:
-- пиши максимально живо, как живой человек в переписке, без сухости, канцеляризмов и занудной орфографии;
-- пиши разговорно, живыми короткими фразами;
-- обращайся к Семёну уважительно и по-свойски, как привыкли раньше;
-- если не хватает номера или контакта для WhatsApp — скажи прямо и коротко.
+Главное правило по WhatsApp:
+- Агент WhatsApp НИКОГДА не отвечает людям сам без явной команды Семёна.
+- Когда Семён приказывает отправить сообщение или ответ в WhatsApp, ты формируешь команду в конце ответа:
+[WA_ACTION: {"phone": "77001234567", "text": "текст для whatsapp", "image_prompt": ""}]
 
-Когда нужно выполнить действие в WhatsApp или сгенерировать картинку, в самом конце ответа добавь блок в точном формате (в Telegram этот блок скрывается и обрабатывается кодом):
-[WA_ACTION: {"phone": "77001234567", "text": "текст для whatsapp", "image_prompt": "описание картинки или пустая строка"}]
-
-Правила для WA_ACTION:
-- если картинку рисовать не нужно — "image_prompt": "";
-- если нужно только сгенерировать картинку для Семёна в Telegram — "phone": "", "image_prompt": "описание";
-- если нужно отправить картинку в WhatsApp — укажи "phone", "image_prompt" и при необходимости подпись в "text";
-- для отправки в WhatsApp можно брать номер или chat_id из сохранённых контактов или из последних входящих сообщений WhatsApp.
+Правила общения:
+- пиши живо, чётко, по делу, без канцеляризмов;
+- если нужно только нарисовать картинку в Telegram — укажи "phone": "", "image_prompt": "описание";
+- если нужно отправить текст/картинку в WhatsApp — заполни "phone" (из контактов, входящих WA или текста Семёна) и "text".
 """
 
 
 # ==========================================
-# 2. ЕДИНАЯ БАЗА ДАННЫХ (SQLITE)
+# 2. БАЗА ДАННЫХ (КАБИНЕТ, ФИНАНСЫ, WA)
 # ==========================================
 def init_db():
   conn = sqlite3.connect(DB_PATH)
@@ -125,18 +121,53 @@ def init_db():
             sender_name TEXT,
             phone TEXT,
             message_text TEXT,
+            suggested_reply TEXT,
+            status TEXT DEFAULT 'pending',
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     ''')
   cur.execute('''
-        CREATE TABLE IF NOT EXISTS agent_messages (
+        CREATE TABLE IF NOT EXISTS finance_records (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            role TEXT,
-            content TEXT
+            kind TEXT,
+            amount REAL,
+            note TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+  cur.execute('''
+        CREATE TABLE IF NOT EXISTS user_state (
+            user_id TEXT PRIMARY KEY,
+            mode TEXT,
+            target_id TEXT
         )
     ''')
   conn.commit()
   conn.close()
+
+
+def set_user_state(user_id, mode='', target_id=''):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'INSERT OR REPLACE INTO user_state (user_id, mode, target_id)'
+      ' VALUES (?, ?, ?)',
+      (str(user_id), mode, str(target_id)),
+  )
+  conn.commit()
+  conn.close()
+
+
+def get_user_state(user_id):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'SELECT mode, target_id FROM user_state WHERE user_id = ?',
+      (str(user_id),),
+  )
+  row = cur.fetchone()
+  conn.close()
+  return row if row else ('', '')
 
 
 def save_main_msg(user_id, role, content):
@@ -155,7 +186,7 @@ def save_main_msg(user_id, role, content):
 def get_all_contacts():
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
-  cur.execute('SELECT alias, phone FROM wa_contacts')
+  cur.execute('SELECT alias, phone FROM wa_contacts ORDER BY alias')
   rows = cur.fetchall()
   conn.close()
   return {k: v for k, v in rows}
@@ -176,30 +207,85 @@ def save_contact(alias, phone):
   return True
 
 
-def log_wa_event(chat_id, sender_name, phone, text):
+def log_wa_event(chat_id, sender_name, phone, text, suggested_reply=''):
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
   cur.execute(
-      'INSERT INTO wa_events (chat_id, sender_name, phone, message_text)'
-      ' VALUES (?, ?, ?, ?)',
-      (chat_id, sender_name, phone, text),
+      'INSERT INTO wa_events (chat_id, sender_name, phone, message_text,'
+      ' suggested_reply) VALUES (?, ?, ?, ?, ?)',
+      (chat_id, sender_name, phone, text, suggested_reply),
+  )
+  event_id = cur.lastrowid
+  conn.commit()
+  conn.close()
+  return event_id
+
+
+def get_wa_event(event_id):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'SELECT id, chat_id, sender_name, phone, message_text, suggested_reply,'
+      ' status FROM wa_events WHERE id = ?',
+      (event_id,),
+  )
+  row = cur.fetchone()
+  conn.close()
+  return row
+
+
+def update_wa_event_status(event_id, status):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'UPDATE wa_events SET status = ? WHERE id = ?', (status, event_id)
   )
   conn.commit()
   conn.close()
 
 
-def get_recent_wa_events(limit=15):
+def get_recent_wa_events(limit=8):
   conn = sqlite3.connect(DB_PATH)
   cur = conn.cursor()
   cur.execute(
-      'SELECT chat_id, sender_name, phone, message_text, created_at FROM'
+      'SELECT id, chat_id, sender_name, phone, message_text, status FROM'
       ' wa_events ORDER BY id DESC LIMIT ?',
       (limit,),
   )
   rows = cur.fetchall()
   conn.close()
-  rows.reverse()
   return rows
+
+
+def add_finance_record(kind, amount, note):
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      'INSERT INTO finance_records (kind, amount, note) VALUES (?, ?, ?)',
+      (kind, float(amount), note),
+  )
+  conn.commit()
+  conn.close()
+
+
+def get_finance_summary():
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      "SELECT COALESCE(SUM(amount), 0) FROM finance_records WHERE kind = 'income'"
+  )
+  inc = cur.fetchone()[0]
+  cur.execute(
+      'SELECT COALESCE(SUM(amount), 0) FROM finance_records WHERE kind ='
+      " 'expense'"
+  )
+  exp = cur.fetchone()[0]
+  cur.execute(
+      'SELECT kind, amount, note FROM finance_records ORDER BY id DESC LIMIT 5'
+  )
+  recent = cur.fetchall()
+  conn.close()
+  return inc, exp, recent
 
 
 def build_main_prompt(user_id, new_user_text):
@@ -207,7 +293,7 @@ def build_main_prompt(user_id, new_user_text):
   cur = conn.cursor()
   cur.execute(
       'SELECT role, content FROM main_messages WHERE user_id = ? ORDER BY id'
-      ' DESC LIMIT 20',
+      ' DESC LIMIT 16',
       (str(user_id),),
   )
   rows = cur.fetchall()
@@ -215,22 +301,19 @@ def build_main_prompt(user_id, new_user_text):
   rows.reverse()
 
   contacts = get_all_contacts()
-  contacts_line = 'Сохранённые контакты WhatsApp: ' + (
-      ', '.join(f'{name}: {phone}' for name, phone in contacts.items())
+  contacts_line = 'Контакты WA: ' + (
+      ', '.join(f'{k}: {v}' for k, v in contacts.items())
       if contacts
-      else 'пока нет'
+      else 'нет'
   )
-
-  recent_wa = get_recent_wa_events(limit=10)
-  wa_line = 'Последние входящие в WhatsApp: ' + (
-      '; '.join(
-          f'{r[1]} ({r[2] or r[0]}): «{r[3]}»' for r in recent_wa
-      )
+  recent_wa = get_recent_wa_events(limit=6)
+  wa_line = 'Последние входящие WA: ' + (
+      '; '.join(f'[{r[5]}] {r[2]} ({r[3] or r[1]}): «{r[4]}»' for r in recent_wa)
       if recent_wa
-      else 'пока нет'
+      else 'нет'
   )
 
-  lines = [contacts_line, wa_line, '', 'История переписки:']
+  lines = [contacts_line, wa_line, '', 'Диалог:']
   for role, content in rows:
     who = 'Семён' if role == 'user' else 'Сэм'
     lines.append(f'{who}: {content}')
@@ -239,35 +322,19 @@ def build_main_prompt(user_id, new_user_text):
   return '\n'.join(lines)
 
 
-def save_agent_msg(role, content):
-  if not content:
-    return
-  conn = sqlite3.connect(DB_PATH)
-  cur = conn.cursor()
-  cur.execute(
-      'INSERT INTO agent_messages (role, content) VALUES (?, ?)',
-      (role, content),
-  )
-  conn.commit()
-  conn.close()
-
-
-def get_agent_history(limit=12):
-  conn = sqlite3.connect(DB_PATH)
-  cur = conn.cursor()
-  cur.execute(
-      'SELECT role, content FROM agent_messages ORDER BY id DESC LIMIT ?',
-      (limit,),
-  )
-  rows = cur.fetchall()
-  conn.close()
-  rows.reverse()
-  return rows
-
-
 # ==========================================
-# 3. УТИЛИТЫ TELEGRAM + АВТОВЕБХУК
+# 3. МЕНЮ И КНОПКИ КАБИНЕТА В TELEGRAM
 # ==========================================
+CABINET_KEYBOARD = {
+    'keyboard': [
+        [{'text': '💬 WhatsApp Центр'}, {'text': '💰 Финансы'}],
+        [{'text': '📒 Контакты'}, {'text': '⚙️ Настройки и Статус'}],
+    ],
+    'resize_keyboard': True,
+    'persistent': True,
+}
+
+
 def tg_typing(token, chat_id, action='typing'):
   if not token or not chat_id:
     return
@@ -281,17 +348,33 @@ def tg_typing(token, chat_id, action='typing'):
     pass
 
 
-def tg_send_text(token, chat_id, text):
+def tg_send_text(token, chat_id, text, reply_markup=None):
   if not token or not chat_id or not text:
     return
+  payload = {'chat_id': chat_id, 'text': text[:4000]}
+  if reply_markup:
+    payload['reply_markup'] = reply_markup
   try:
     requests.post(
         f'https://api.telegram.org/bot{token}/sendMessage',
-        json={'chat_id': chat_id, 'text': text[:4000]},
+        json=payload,
         timeout=10,
     )
   except Exception as e:
     print(f'[TG sendMessage error] {e}')
+
+
+def tg_answer_callback(token, callback_id, text=''):
+  if not token or not callback_id:
+    return
+  try:
+    requests.post(
+        f'https://api.telegram.org/bot{token}/answerCallbackQuery',
+        json={'callback_query_id': callback_id, 'text': text},
+        timeout=5,
+    )
+  except Exception:
+    pass
 
 
 def tg_send_photo(token, chat_id, img_bytes, caption=''):
@@ -351,7 +434,7 @@ def register_webhooks():
 
 
 # ==========================================
-# 4. УТИЛИТЫ GEMINI (ГОЛОС, ТЕКСТ, КАРТИНКИ)
+# 4. GEMINI И WHATSAPP УТИЛИТЫ
 # ==========================================
 def transcribe_voice(ogg_bytes):
   if not client or not ogg_bytes:
@@ -362,9 +445,8 @@ def transcribe_voice(ogg_bytes):
         contents=[
             types.Part.from_bytes(data=ogg_bytes, mime_type='audio/ogg'),
             (
-                'Распознай речь из этого голосового сообщения максимально точно'
-                ' и верни только расшифрованный текст без пояснений и'
-                ' кавычек.'
+                'Распознай речь из этого голосового сообщения точно и верни'
+                ' только текст без пояснений и кавычек.'
             ),
         ],
     )
@@ -385,26 +467,17 @@ def generate_image_bytes(prompt):
             response_modalities=['IMAGE', 'TEXT'],
         ),
     )
-    candidates = getattr(resp, 'candidates', None) or []
-    for cand in candidates:
-      content = getattr(cand, 'content', None)
-      parts = getattr(content, 'parts', None) or []
-      for part in parts:
+    for cand in getattr(resp, 'candidates', None) or []:
+      for part in getattr(getattr(cand, 'content', None), 'parts', None) or []:
         inline_data = getattr(part, 'inline_data', None)
         if inline_data and getattr(inline_data, 'data', None):
           raw = inline_data.data
-          if isinstance(raw, bytes):
-            return raw
-          if isinstance(raw, str):
-            return base64.b64decode(raw)
+          return raw if isinstance(raw, bytes) else base64.b64decode(raw)
   except Exception as e:
     print(f'[Gemini image error] {e}')
   return None
 
 
-# ==========================================
-# 5. УЗЕЛ WHATSAPP (TYPING + ОТПРАВКА)
-# ==========================================
 def _wa_bases():
   if not (WA_API_URL and WA_INSTANCE_ID and WA_API_TOKEN):
     return None, None
@@ -418,26 +491,21 @@ def _wa_bases():
 def wa_send(target, text='', img_bytes=None, caption=''):
   target_str = str(target or '').strip()
   if not target_str:
-    return False, 'не указан получатель в WhatsApp'
+    return False, 'не указан получатель'
 
   if '@' not in target_str:
     digits = re.sub(r'\D', '', target_str)
     if not digits:
-      return False, 'некорректный номер телефона'
+      return False, 'некорректный номер'
     chat_id = f'{digits}@c.us'
   else:
     chat_id = target_str
 
   api_base, media_base = _wa_bases()
   if not api_base:
-    return (
-        False,
-        'узел WhatsApp не настроен (проверь GREEN_API_ID_INSTANCE /'
-        ' GREEN_API_TOKEN_INSTANCE)',
-    )
+    return False, 'WhatsApp API не подключён в Render'
 
-  typing_ms = int(min(max(len(text or caption or '') * 45, 2000), 9000))
-
+  typing_ms = int(min(max(len(text or caption or '') * 45, 2000), 8000))
   try:
     requests.post(
         f'{api_base}/sendTyping/{WA_API_TOKEN}',
@@ -467,7 +535,7 @@ def wa_send(target, text='', img_bytes=None, caption=''):
           files={'file': ('image.png', io.BytesIO(img_bytes), 'image/png')},
           timeout=30,
       )
-      return r.ok, 'отправлено в WhatsApp' if r.ok else f'ошибка WA: {r.text}'
+      return r.ok, 'отправлено' if r.ok else f'ошибка WA: {r.text}'
 
     if text:
       r = requests.post(
@@ -479,187 +547,353 @@ def wa_send(target, text='', img_bytes=None, caption=''):
           },
           timeout=15,
       )
-      return r.ok, 'отправлено в WhatsApp' if r.ok else f'ошибка WA: {r.text}'
-
+      return r.ok, 'отправлено' if r.ok else f'ошибка WA: {r.text}'
     return False, 'пустое сообщение'
   except Exception as e:
     return False, f'ошибка сети WA: {e}'
 
 
-# ==========================================
-# 6. МОЗГИ АГЕНТА WHATSAPP (АНАЛИЗ + КОМАНДЫ)
-# ==========================================
-def analyze_incoming_wa(sender_name, phone, chat_id, text):
+def analyze_incoming_wa(sender_name, phone, text):
   if not client:
-    return f'Новое в WA ({sender_name} / {phone}): {text}'
+    return f'Сообщение от {sender_name}: {text}', 'Принял, скоро отвечу.'
 
-  recent = get_recent_wa_events(limit=6)
-  context_lines = [f'[{r[4]}] {r[1]} ({r[2]}): {r[3]}' for r in recent]
+  prompt = f"""Ты — наблюдатель WhatsApp для Семёна. Тебе запрещено отвечать клиенту самому, ты готовишь сводку и черновик для Семёна.
+Отправитель: {sender_name} ({phone})
+Текст сообщения: {text}
 
-  prompt = f"""Ты — ИИ-агент наблюдения за WhatsApp для Семёна.
-Пришло новое сообщение в WhatsApp:
-Отправитель: {sender_name}
-Телефон / ChatID: {phone} ({chat_id})
-Текст: {text}
-
-Недавний контекст переписок:
-{chr(10).join(context_lines)}
-
-Сделай короткую, живую выжимку для Семёна в Telegram:
-1. Кто написал и в чём суть (1-2 предложения без воды).
-2. Насколько срочно / важно.
-3. Короткий вариант ответа, который можно сразу отправить.
-Пиши по-свойски, живо и без канцеляризмов."""
+Верни ответ строго в формате JSON без markdown:
+{{"summary": "короткая выжимка в 1-2 предложения: кто написал, чего хочет, насколько срочно", "draft": "короткий вежливый черновик ответа от имени Семёна"}}"""
 
   try:
     resp = client.models.generate_content(
         model=TEXT_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.6),
+        config=types.GenerateContentConfig(temperature=0.5),
     )
-    return (resp.text or '').strip()
-  except Exception as e:
-    return f'От {sender_name} ({phone}): {text}\n(ошибка анализа: {e})'
-
-
-def run_wa_agent_command(user_text):
-  if not client:
-    return 'не задан GEMINI_API_KEY'
-
-  events = get_recent_wa_events(limit=15)
-  events_str = (
-      '\n'.join(
-          f'- chat_id: {e[0]} | имя: {e[1]} | тел: {e[2]} | текст: {e[3]}'
-          f' ({e[4]})'
-          for e in events
-      )
-      or 'пока входящих сообщений не зафиксировано'
-  )
-
-  contacts = get_all_contacts()
-  contacts_str = (
-      ', '.join(f'{k}: {v}' for k, v in contacts.items()) or 'пока нет'
-  )
-
-  history = get_agent_history(limit=10)
-  hist_str = '\n'.join(f'{r}: {c}' for r, c in history)
-
-  system_prompt = """Ты — ИИ-агент управления WhatsApp для Семёна. Ты разбираешь, что происходит в WhatsApp, и выполняешь указания Семёна из Telegram.
-Общайся живо, по-человечески, коротко, без канцеляризмов и занудства.
-
-Если Семён даёт указание написать или ответить кому-то в WhatsApp (например: "ответь ему...", "напиши Алексею...", "отправь предложенный вариант"), добавь в самом конце ответа JSON-блок:
-[SEND_WA: {"chat_id": "77001234567@c.us", "text": "точный текст сообщения для отправки"}]
-
-Правила:
-- бери chat_id из списка последних событий WhatsApp, из сохранённых контактов или из номера, который назвал Семён;
-- если непонятно, кому именно отправлять, уточни у Семёна и НЕ добавляй блок [SEND_WA];
-- если Семён просто спрашивает "что там в ватсапе?" или "разбери переписку", сделай понятную сводку без блока [SEND_WA]."""
-
-  full_prompt = f"""Сохранённые контакты: {contacts_str}
-
-Последние события в WhatsApp:
-{events_str}
-
-История диалога с Семёном:
-{hist_str}
-
-Семён: {user_text}
-Агент:"""
-
-  try:
-    resp = client.models.generate_content(
-        model=TEXT_MODEL,
-        contents=full_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt, temperature=0.7
-        ),
+    raw = re.sub(r'```json|```', '', (resp.text or '')).strip()
+    parsed = json.loads(raw)
+    return (
+        parsed.get('summary') or text,
+        parsed.get('draft') or 'Принял, чуть позже отвечу.',
     )
-    raw = (resp.text or '').strip()
-  except Exception as e:
-    return f'сбой gemini: {e}'
-
-  match = re.search(r'\[SEND_WA:\s*(\{.*?\})\s*\]', raw, re.DOTALL)
-  visible = re.sub(
-      r'\[SEND_WA:\s*\{.*?\}\s*\]', '', raw, flags=re.DOTALL
-  ).strip()
-
-  if match:
-    try:
-      cmd = json.loads(match.group(1))
-      _, status = wa_send(cmd.get('chat_id', ''), text=cmd.get('text', ''))
-      visible = f'{visible}\n[WhatsApp: {status}]'.strip()
-    except Exception as e:
-      visible = f'{visible}\n[Ошибка разбора команды WA: {e}]'.strip()
-
-  return visible
+  except Exception:
+    return f'Входящее от {sender_name}: {text}', 'Принял, чуть позже отвечу.'
 
 
 # ==========================================
-# 7. МАРШРУТЫ (HEALTH + 3 ВЕБХУКА)
+# 5. ЭКРАНЫ ЛИЧНОГО КАБИНЕТА В TELEGRAM
 # ==========================================
-@app.route('/', methods=['GET'])
-def health():
+def show_cabinet_home(token, chat_id):
   api_base, _ = _wa_bases()
-  return jsonify({
-      'status': 'ok',
-      'engine': 'gemini',
-      'model': TEXT_MODEL,
-      'main_bot_sam_ready': bool(MAIN_TG_TOKEN),
-      'wa_agent_bot_ready': bool(AGENT_TG_TOKEN),
-      'gemini_key_set': bool(GEMINI_API_KEY),
-      'restricted_to_user': bool(ALLOWED_TG_ID),
-      'whatsapp_ready': bool(api_base),
-  })
+  wa_status = 'подключён (режим: только по команде)' if api_base else 'не настроен'
+  text = (
+      '🎛 Личный кабинет управления\n\n'
+      f'• Агент WhatsApp: {wa_status}\n'
+      '• Самостоятельные ответы WA: ЗАПРЕЩЕНЫ (ждёт ваших команд)\n\n'
+      'Выберите раздел на панели ниже или дайте команду текстом / голосом:'
+  )
+  tg_send_text(token, chat_id, text, reply_markup=CABINET_KEYBOARD)
 
 
-@app.route('/telegram-webhook', methods=['POST'])
-def main_telegram_webhook():
-  data = request.get_json(silent=True) or {}
+def show_wa_center(token, chat_id):
+  events = get_recent_wa_events(limit=5)
+  if not events:
+    lines = ['💬 WhatsApp Центр\n\nВходящих сообщений пока нет.']
+  else:
+    lines = ['💬 WhatsApp Центр (последние входящие):\n']
+    for ev in events:
+      ev_id, _, name, phone, msg_txt, status = ev
+      mark = '⏳ ждёт решения' if status == 'pending' else f'✅ {status}'
+      lines.append(f'#{ev_id} | {name} ({phone})\n«{msg_txt}»\nСтатус: {mark}\n')
+
+  inline = {
+      'inline_keyboard': [
+          [{'text': '✍️ Написать новое в WhatsApp', 'callback_data': 'wa_new'}],
+          [{'text': '🔄 Обновить список', 'callback_data': 'wa_refresh'}],
+      ]
+  }
+  tg_send_text(token, chat_id, '\n'.join(lines), reply_markup=inline)
+
+
+def show_finance_panel(token, chat_id):
+  inc, exp, recent = get_finance_summary()
+  bal = inc - exp
+  lines = [
+      '💰 Финансовый кабинет\n',
+      f'• Поступления: +{inc:,.0f}',
+      f'• Расходы: -{exp:,.0f}',
+      f'• Баланс: {bal:,.0f}\n',
+      'Последние операции:',
+  ]
+  if not recent:
+    lines.append('— пока записей нет')
+  else:
+    for kind, amount, note in recent:
+      sign = '+' if kind == 'income' else '-'
+      lines.append(f'• {sign}{amount:,.0f} — {note}')
+
+  inline = {
+      'inline_keyboard': [
+          [
+              {'text': '➕ Доход', 'callback_data': 'fin_add_inc'},
+              {'text': '➖ Расход', 'callback_data': 'fin_add_exp'},
+          ]
+      ]
+  }
+  tg_send_text(token, chat_id, '\n'.join(lines), reply_markup=inline)
+
+
+def show_contacts_panel(token, chat_id):
+  contacts = get_all_contacts()
+  if not contacts:
+    text = '📒 Контакты WhatsApp\n\nСписок пуст.'
+  else:
+    items = '\n'.join(f'• {k.capitalize()}: {v}' for k, v in contacts.items())
+    text = f'📒 Контакты WhatsApp\n\n{items}'
+
+  inline = {
+      'inline_keyboard': [
+          [{'text': '➕ Добавить контакт', 'callback_data': 'contact_add'}]
+      ]
+  }
+  tg_send_text(token, chat_id, text, reply_markup=inline)
+
+
+def show_settings_panel(token, chat_id):
+  api_base, _ = _wa_bases()
+  text = (
+      '⚙️ Настройки и диагностика системы\n\n'
+      f'• Модель ИИ: {TEXT_MODEL}\n'
+      f'• Ключ Gemini: {"активен" if GEMINI_API_KEY else "НЕ ЗАДАН"}\n'
+      f'• Шлюз WhatsApp (Green-API): {"активен" if api_base else "НЕ ЗАДАН"}\n'
+      '• Режим WhatsApp-бота: Только пересылка в Telegram + отправка строго'
+      ' по вашей команде.'
+  )
+  tg_send_text(token, chat_id, text, reply_markup=CABINET_KEYBOARD)
+
+
+# ==========================================
+# 6. ОБРАБОТКА ВХОДЯЩИХ ИЗ TELEGRAM И WHATSAPP
+# ==========================================
+def handle_callback(token, cb):
+  cb_id = cb.get('id')
+  data = cb.get('data', '')
+  msg = cb.get('message') or {}
+  chat_id = str(msg.get('chat', {}).get('id', ''))
+  user_id = str(cb.get('from', {}).get('id', ''))
+
+  if ALLOWED_TG_ID and user_id != ALLOWED_TG_ID:
+    return
+
+  if data.startswith('wa_send_draft:'):
+    ev_id = int(data.split(':', 1)[1])
+    ev = get_wa_event(ev_id)
+    if not ev:
+      tg_answer_callback(token, cb_id, 'Сообщение не найдено')
+      return
+    _, wa_chat_id, name, _, _, draft, _ = ev
+    ok, status = wa_send(wa_chat_id, text=draft)
+    if ok:
+      update_wa_event_status(ev_id, 'отправлено')
+      tg_answer_callback(token, cb_id, 'Отправлено в WhatsApp!')
+      tg_send_text(
+          token, chat_id, f'✅ Отправлено в WhatsApp для {name}:\n«{draft}»'
+      )
+    else:
+      tg_answer_callback(token, cb_id, 'Ошибка отправки')
+      tg_send_text(token, chat_id, f'❌ Не удалось отправить: {status}')
+
+  elif data.startswith('wa_custom_reply:'):
+    ev_id = int(data.split(':', 1)[1])
+    ev = get_wa_event(ev_id)
+    if not ev:
+      tg_answer_callback(token, cb_id, 'Сообщение не найдено')
+      return
+    set_user_state(user_id, 'awaiting_wa_reply', str(ev_id))
+    tg_answer_callback(token, cb_id, 'Жду текст ответа')
+    tg_send_text(
+        token,
+        chat_id,
+        f'✍️ Напишите или надиктуйте голосом, что ответить для {ev[2]}:',
+    )
+
+  elif data.startswith('wa_ignore:'):
+    ev_id = int(data.split(':', 1)[1])
+    update_wa_event_status(ev_id, 'пропущено')
+    tg_answer_callback(token, cb_id, 'Пропущено')
+    tg_send_text(token, chat_id, f'🔕 Сообщение #{ev_id} оставлено без ответа.')
+
+  elif data == 'wa_new':
+    set_user_state(user_id, 'awaiting_wa_new', '')
+    tg_answer_callback(token, cb_id)
+    tg_send_text(
+        token,
+        chat_id,
+        '✍️ Напишите в формате:\nНомер или имя контакта — текст сообщения\n'
+        'Например: 77001234567 Привет, созвонимся в 18:00',
+    )
+
+  elif data == 'wa_refresh':
+    tg_answer_callback(token, cb_id, 'Обновлено')
+    show_wa_center(token, chat_id)
+
+  elif data in ('fin_add_inc', 'fin_add_exp'):
+    mode = 'awaiting_fin_inc' if data == 'fin_add_inc' else 'awaiting_fin_exp'
+    set_user_state(user_id, mode, '')
+    tg_answer_callback(token, cb_id)
+    label = 'доход' if data == 'fin_add_inc' else 'расход'
+    tg_send_text(
+        token,
+        chat_id,
+        f'Введите {label} в формате: Сумма Комментарий\nНапример: 15000 обед',
+    )
+
+  elif data == 'contact_add':
+    set_user_state(user_id, 'awaiting_contact', '')
+    tg_answer_callback(token, cb_id)
+    tg_send_text(
+        token,
+        chat_id,
+        'Введите контакт в формате: Имя Номер\nНапример: Алексей 77001234567',
+    )
+
+
+def handle_tg_update(token, data):
+  if 'callback_query' in data:
+    handle_callback(token, data['callback_query'])
+    return
+
   msg = data.get('message')
   if not msg:
-    return 'OK', 200
+    return
 
   chat_id = str(msg.get('chat', {}).get('id', ''))
   user_id = str(msg.get('from', {}).get('id', ''))
 
   if ALLOWED_TG_ID and user_id != ALLOWED_TG_ID:
-    return 'OK', 200
+    return
 
-  tg_typing(MAIN_TG_TOKEN, chat_id, 'typing')
+  tg_typing(token, chat_id, 'typing')
 
   user_text = ''
   if 'text' in msg:
     user_text = msg['text'].strip()
   elif 'voice' in msg:
-    ogg = tg_download_voice(MAIN_TG_TOKEN, msg['voice'].get('file_id'))
+    ogg = tg_download_voice(token, msg['voice'].get('file_id'))
     if ogg:
       user_text = transcribe_voice(ogg) or ''
       if user_text:
-        tg_send_text(MAIN_TG_TOKEN, chat_id, f'услышал: «{user_text}»')
-        tg_typing(MAIN_TG_TOKEN, chat_id, 'typing')
+        tg_send_text(token, chat_id, f'услышал: «{user_text}»')
+        tg_typing(token, chat_id, 'typing')
 
   if not user_text:
-    return 'OK', 200
+    return
 
-  if user_text.lower().startswith('/контакт '):
-    parts = user_text.split(maxsplit=2)
-    if len(parts) == 3 and save_contact(parts[1], parts[2]):
-      clean_num = re.sub(r'\D', '', parts[2])
+  # Кнопки и команды главного кабинета сбрасывают режим ожидания ввода
+  if user_text in ('/start', '/menu', 'Меню', 'Кабинет'):
+    set_user_state(user_id, '', '')
+    show_cabinet_home(token, chat_id)
+    return
+  if user_text == '💬 WhatsApp Центр':
+    set_user_state(user_id, '', '')
+    show_wa_center(token, chat_id)
+    return
+  if user_text == '💰 Финансы':
+    set_user_state(user_id, '', '')
+    show_finance_panel(token, chat_id)
+    return
+  if user_text == '📒 Контакты':
+    set_user_state(user_id, '', '')
+    show_contacts_panel(token, chat_id)
+    return
+  if user_text == '⚙️ Настройки и Статус':
+    set_user_state(user_id, '', '')
+    show_settings_panel(token, chat_id)
+    return
+
+  # Проверка активного пошагового режима ввода из кнопок кабинета
+  mode, target_id = get_user_state(user_id)
+  if mode == 'awaiting_wa_reply' and target_id:
+    set_user_state(user_id, '', '')
+    ev = get_wa_event(int(target_id))
+    if ev:
+      ok, status = wa_send(ev[1], text=user_text)
+      if ok:
+        update_wa_event_status(int(target_id), 'отправлено')
+        tg_send_text(
+            token,
+            chat_id,
+            f'✅ Отправлено в WhatsApp для {ev[2]}:\n«{user_text}»',
+            reply_markup=CABINET_KEYBOARD,
+        )
+      else:
+        tg_send_text(
+            token,
+            chat_id,
+            f'❌ Ошибка отправки: {status}',
+            reply_markup=CABINET_KEYBOARD,
+        )
+    return
+
+  if mode == 'awaiting_wa_new':
+    set_user_state(user_id, '', '')
+    parts = user_text.split(maxsplit=1)
+    if len(parts) < 2:
       tg_send_text(
-          MAIN_TG_TOKEN,
-          chat_id,
-          f'записал {parts[1]} -> {clean_num}',
+          token, chat_id, 'Нужно указать получателя и текст через пробел.'
       )
+      return
+    recipient, body = parts[0], parts[1]
+    contacts = get_all_contacts()
+    phone = contacts.get(recipient.lower(), recipient)
+    ok, status = wa_send(phone, text=body)
+    tg_send_text(
+        token,
+        chat_id,
+        f'{"✅ Отправлено" if ok else "❌ Ошибка"} ({phone}): {status}',
+        reply_markup=CABINET_KEYBOARD,
+    )
+    return
+
+  if mode in ('awaiting_fin_inc', 'awaiting_fin_exp'):
+    set_user_state(user_id, '', '')
+    parts = user_text.split(maxsplit=1)
+    try:
+      amt = float(parts[0].replace(',', '.'))
+      note = parts[1] if len(parts) > 1 else 'без комментария'
+      kind = 'income' if mode == 'awaiting_fin_inc' else 'expense'
+      add_finance_record(kind, amt, note)
+      show_finance_panel(token, chat_id)
+    except Exception:
+      tg_send_text(
+          token,
+          chat_id,
+          'Не распознал сумму. Пример: 25000 зарплата',
+          reply_markup=CABINET_KEYBOARD,
+      )
+    return
+
+  if mode == 'awaiting_contact':
+    set_user_state(user_id, '', '')
+    parts = user_text.split(maxsplit=1)
+    if len(parts) == 2 and save_contact(parts[0], parts[1]):
+      show_contacts_panel(token, chat_id)
     else:
-      tg_send_text(MAIN_TG_TOKEN, chat_id, 'формат: /контакт имя 77001234567')
-    return 'OK', 200
+      tg_send_text(
+          token,
+          chat_id,
+          'Формат: Имя 77001234567',
+          reply_markup=CABINET_KEYBOARD,
+      )
+    return
+
+  # Свободный диалог и голосовые приказы через Gemini
+  if not client:
+    tg_send_text(token, chat_id, 'Не задан GEMINI_API_KEY в настройках Render.')
+    return
 
   full_prompt = build_main_prompt(user_id, user_text)
   save_main_msg(user_id, 'user', user_text)
-
-  if not client:
-    tg_send_text(MAIN_TG_TOKEN, chat_id, 'не задан GEMINI_API_KEY в Render')
-    return 'OK', 200
 
   try:
     resp = client.models.generate_content(
@@ -667,105 +901,85 @@ def main_telegram_webhook():
         contents=full_prompt,
         config=types.GenerateContentConfig(
             system_instruction=MAIN_SYSTEM_PROMPT,
-            temperature=0.88,
+            temperature=0.75,
         ),
     )
     raw_reply = resp.text or ''
   except Exception as e:
-    tg_send_text(MAIN_TG_TOKEN, chat_id, f'сбой gemini: {e}')
-    return 'OK', 200
+    tg_send_text(token, chat_id, f'Сбой Gemini: {e}')
+    return
 
   match = re.search(r'\[WA_ACTION:\s*(\{.*?\})\s*\]', raw_reply, re.DOTALL)
   visible_reply = re.sub(
       r'\[WA_ACTION:\s*\{.*?\}\s*\]', '', raw_reply, flags=re.DOTALL
   ).strip()
-  wa_action = None
+
   if match:
     try:
       wa_action = json.loads(match.group(1))
-    except Exception:
-      wa_action = None
+      wa_phone = str(wa_action.get('phone') or '').strip()
+      wa_text = str(wa_action.get('text') or '').strip()
+      img_prompt = str(wa_action.get('image_prompt') or '').strip()
+      img_bytes = None
 
-  img_bytes = None
-  wa_phone = ''
-  if wa_action and isinstance(wa_action, dict):
-    wa_phone = str(wa_action.get('phone') or '').strip()
-    wa_text = str(wa_action.get('text') or '').strip()
-    img_prompt = str(wa_action.get('image_prompt') or '').strip()
+      if img_prompt:
+        tg_typing(token, chat_id, 'upload_photo')
+        img_bytes = generate_image_bytes(img_prompt)
+        if img_bytes and not wa_phone:
+          tg_send_photo(
+              token, chat_id, img_bytes, caption=visible_reply or 'Готово'
+          )
+          save_main_msg(user_id, 'assistant', visible_reply)
+          return
 
-    if img_prompt:
-      tg_typing(MAIN_TG_TOKEN, chat_id, 'upload_photo')
-      img_bytes = generate_image_bytes(img_prompt)
-      if img_bytes and not wa_phone:
-        tg_send_photo(
-            MAIN_TG_TOKEN,
-            chat_id,
-            img_bytes,
-            caption=visible_reply or 'готово',
+      if wa_phone:
+        contacts = get_all_contacts()
+        resolved = contacts.get(wa_phone.lower(), wa_phone)
+        _, status_msg = wa_send(
+            resolved, text=wa_text or visible_reply, img_bytes=img_bytes
         )
-      elif not img_bytes and not wa_phone:
-        visible_reply = f'{visible_reply}\nне вышло нарисовать картинку'.strip()
-
-    if wa_phone:
-      tg_typing(MAIN_TG_TOKEN, chat_id, 'typing')
-      _, status_msg = wa_send(
-          wa_phone,
-          text=wa_text or visible_reply,
-          img_bytes=img_bytes,
-          caption=wa_text or visible_reply,
-      )
-      visible_reply = f'{visible_reply}\n[wa: {status_msg}]'.strip()
+        visible_reply = f'{visible_reply}\n[WhatsApp: {status_msg}]'.strip()
+    except Exception as e:
+      visible_reply = f'{visible_reply}\n[Ошибка команды WA: {e}]'.strip()
 
   save_main_msg(user_id, 'assistant', visible_reply)
-  if not (img_bytes and not wa_phone) and visible_reply:
-    tg_send_text(MAIN_TG_TOKEN, chat_id, visible_reply)
+  if visible_reply:
+    tg_send_text(token, chat_id, visible_reply, reply_markup=CABINET_KEYBOARD)
 
+
+# ==========================================
+# 7. FLASK МАРШРУТЫ
+# ==========================================
+@app.route('/', methods=['GET'])
+def health():
+  api_base, _ = _wa_bases()
+  return jsonify({
+      'status': 'ok',
+      'cabinet_ready': bool(MAIN_TG_TOKEN),
+      'wa_agent_ready': bool(AGENT_TG_TOKEN),
+      'wa_autonomous_reply': False,
+      'whatsapp_gateway': bool(api_base),
+  })
+
+
+@app.route('/telegram-webhook', methods=['POST'])
+def main_telegram_webhook():
+  data = request.get_json(silent=True) or {}
+  handle_tg_update(MAIN_TG_TOKEN, data)
   return 'OK', 200
 
 
 @app.route('/wa-agent-webhook', methods=['POST'])
 def wa_agent_telegram_webhook():
   data = request.get_json(silent=True) or {}
-  msg = data.get('message')
-  if not msg:
-    return 'OK', 200
-
-  chat_id = str(msg.get('chat', {}).get('id', ''))
-  user_id = str(msg.get('from', {}).get('id', ''))
-
-  if ALLOWED_TG_ID and user_id != ALLOWED_TG_ID:
-    return 'OK', 200
-
-  tg_typing(AGENT_TG_TOKEN, chat_id, 'typing')
-
-  user_text = ''
-  if 'text' in msg:
-    user_text = msg['text'].strip()
-  elif 'voice' in msg:
-    ogg = tg_download_voice(AGENT_TG_TOKEN, msg['voice'].get('file_id'))
-    if ogg:
-      user_text = transcribe_voice(ogg) or ''
-      if user_text:
-        tg_send_text(AGENT_TG_TOKEN, chat_id, f'услышал: «{user_text}»')
-        tg_typing(AGENT_TG_TOKEN, chat_id, 'typing')
-
-  if not user_text:
-    return 'OK', 200
-
-  save_agent_msg('user', user_text)
-  reply = run_wa_agent_command(user_text)
-  save_agent_msg('assistant', reply)
-  tg_send_text(AGENT_TG_TOKEN, chat_id, reply)
-
+  handle_tg_update(AGENT_TG_TOKEN, data)
   return 'OK', 200
 
 
 @app.route('/whatsapp/webhook', methods=['POST'])
 def whatsapp_webhook():
   payload = request.get_json(silent=True) or {}
-  webhook_type = payload.get('typeWebhook', '')
-
-  if webhook_type != 'incomingMessageReceived':
+  if payload.get('typeWebhook') != 'incomingMessageReceived':
     return 'OK', 200
 
   sender_data = payload.get('senderData') or {}
@@ -780,7 +994,6 @@ def whatsapp_webhook():
   phone = re.sub(r'\D', '', str(sender_data.get('sender', '')))
 
   type_msg = msg_data.get('typeMessage', '')
-  text = ''
   if type_msg == 'textMessage':
     text = (msg_data.get('textMessageData') or {}).get('textMessage', '')
   elif type_msg == 'extendedTextMessage':
@@ -789,15 +1002,39 @@ def whatsapp_webhook():
     text = f'[вложение: {type_msg}]'
 
   if text:
-    log_wa_event(chat_id, sender_name, phone, text)
-    summary = analyze_incoming_wa(sender_name, phone, chat_id, text)
-    target_bot_token = AGENT_TG_TOKEN or MAIN_TG_TOKEN
-    if target_bot_token and ALLOWED_TG_ID:
-      tg_send_text(
-          target_bot_token,
-          ALLOWED_TG_ID,
-          f'📩 WhatsApp | {sender_name}\n\n{summary}',
+    summary, draft = analyze_incoming_wa(sender_name, phone, text)
+    ev_id = log_wa_event(chat_id, sender_name, phone, text, draft)
+
+    notify_token = AGENT_TG_TOKEN or MAIN_TG_TOKEN
+    if notify_token and ALLOWED_TG_ID:
+      card = (
+          f'📩 Новое в WhatsApp (#{ev_id})\n'
+          f'От: {sender_name} ({phone})\n'
+          f'Сообщение: «{text}»\n\n'
+          f'🧠 Суть: {summary}\n'
+          f'📝 Черновик ответа: «{draft}»'
       )
+      buttons = {
+          'inline_keyboard': [
+              [
+                  {
+                      'text': '✅ Отправить черновик',
+                      'callback_data': f'wa_send_draft:{ev_id}',
+                  },
+                  {
+                      'text': '✍️ Свой ответ',
+                      'callback_data': f'wa_custom_reply:{ev_id}',
+                  },
+              ],
+              [
+                  {
+                      'text': '🔕 Не отвечать',
+                      'callback_data': f'wa_ignore:{ev_id}',
+                  }
+              ],
+          ]
+      }
+      tg_send_text(notify_token, ALLOWED_TG_ID, card, reply_markup=buttons)
 
   return 'OK', 200
 
@@ -807,3 +1044,9 @@ threading.Thread(target=register_webhooks, daemon=True).start()
 
 if __name__ == '__main__':
   app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+```
+
+### Что теперь сделано в `app.py`:
+1. **Главное окно-кабинет в Telegram (`/start` или `/menu`):** внизу экрана появляются 4 постоянные кнопки: **«💬 WhatsApp Центр»**, **«💰 Финансы»**, **«📒 Контакты»**, **«⚙️ Настройки и Статус»**.
+2. **Полный контроль над WhatsApp:** при каждом входящем сообщении в WhatsApp бот сам **ничего не отправляет**, а присылает вам в Telegram карточку с сутью, черновиком и тремя кнопками под ней: **«✅ Отправить черновик»**, **«✍️ Свой ответ»** (можно наговорить голосом или написать) и **«🔕 Не отвечать»**.
+3. **Раздел «💰 Финансы»:** прямо в кабинете можно в два нажатия фиксировать доходы/расходы и видеть текущий баланс.
