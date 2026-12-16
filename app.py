@@ -1320,9 +1320,9 @@ def whatsapp_webhook():
             f"История переписки с {sender_name} ({chat_id}):\n{chat_hist_block}\n\n"
             f"Новое входящее сообщение от {sender_name} ({phone}): «{text}».\n\n"
             f"Правила работы:\n"
-            f"1. Если это первое/новое обращение в диалоге, вежливо представься как Николь, помощница Семёна Викторовича, и общайся в контексте.\n"
+            f"1. Если это первое/новое обращение в диалоге, вежливо представься как Николь, помощница Семёна Викторовича, а в продолжении диалога общайся живо и естественно в контексте.\n"
             f"2. Если в сообщении есть задача (например, сделать картинку или найти информацию через Google), выполни её.\n"
-            f"3. Если для точного ответа не хватает фактов, полномочий или знаний из правил/контекста, честно сообщи собеседнику, что уточнишь у Семёна Викторовича, и в конце добавь тег [NEED_OWNER_HELP].\n"
+            f"3. На обычные живые реплики, вопросы общего характера и светскую переписку отвечай сама в рамках контекста и правил — ставь тег [NEED_OWNER_HELP] ТОЛЬКО если собеседник задаёт конкретный закрытый вопрос по делам/решениям/договоренностям Семёна, которого нет в базе знаний и контексте.\n"
             f"4. Если нужна картинка, добавь в конец тег [GEN_IMAGE: подробное описание картинки].\n\n"
             f"Сформируй ответ ровно в таком формате:\n"
             f"ОТВЕТ_НИКОЛЬ: <текст ответа для собеседника в WhatsApp>\n"
@@ -1368,11 +1368,24 @@ def whatsapp_webhook():
 
     if token and allowed_id:
         clean_for_tg = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
+        clean_wa_reply = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
+        wa_ok = False
+        wa_status = "нет текста для отправки"
+        if clean_wa_reply:
+            wa_ok, wa_status = wa_send_message(chat_id, clean_wa_reply[:1500])
+
+        delivery_line = (
+            f"✅ Ответ в WhatsApp отправлен: «{clean_wa_reply[:400]}»"
+            if wa_ok
+            else f"❌ В WhatsApp НЕ отправлено ({wa_status})"
+        )
+
         tg_send_text(
             token,
             allowed_id,
             f"📩 WhatsApp | {sender_name} ({phone})\n"
             f"Текст: {text}\n"
+            f"{delivery_line}\n"
             f"{clean_for_tg}",
         )
         if "[GEN_IMAGE:" in raw_ai:
@@ -1387,10 +1400,6 @@ def whatsapp_webhook():
             f"Сообщение: «{text}»\n\n"
             f"Напишите здесь, что ответить или какое правило запомнить — и передайте через бота Сэму.",
         )
-
-    clean_wa_reply = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
-    if clean_wa_reply and not needs_owner_help and (wa_mode == "auto" or True):
-        wa_send_message(chat_id, clean_wa_reply[:1500])
 
     return "OK", 200
 
