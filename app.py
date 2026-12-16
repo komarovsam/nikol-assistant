@@ -1103,6 +1103,14 @@ def handle_tg_update(token, update):
             tg_send_text(token, chat_id, "Не нашёл правило с таким номером.")
         return
     if low.startswith("/add_contact "):
+        raw_c = user_text[13:].strip()
+        if raw_c:
+            cnt = parse_and_import_contacts(raw_c)
+            if cnt:
+                tg_send_text(token, chat_id, f"📒 Добавлено/обновлено контактов: {cnt}")
+            else:
+                tg_send_text(token, chat_id, "Не удалось разобрать контакт. Пример: /add_contact Алексей 77001234567")
+        return
     # Авто-запоминание фраз "Запомни: ..." / "Правило: ..." / указаний поведения
     mem_match = re.match(
         r"^(?:запомни|запомнить|правило|в дальнейшем)[:\s]+(.+)$",
@@ -1388,9 +1396,6 @@ def whatsapp_webhook():
 
 
 init_db()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
