@@ -315,15 +315,48 @@ def get_contacts_list(limit=100):
     cur = conn.cursor()
     cur.execute("SELECT id, name, phone, chat_id FROM contacts ORDER BY id DESC LIMIT ?", (limit,))
     rows = cur.fetchall()
+    if len(rows) < limit:
+        cur.execute(
+            "SELECT DISTINCT sender_name, phone, chat_id FROM wa_events "
+            "WHERE chat_id NOT LIKE '%@g.us' AND COALESCE(phone, '') != '' ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        known_phones = {re.sub(r"\D", "", str(r[2])) for r in rows}
+        idx_start = len(rows) + 1000
+        for s_name, s_phone, s_cid in cur.fetchall():
+            digits = re.sub(r"\D", "", str(s_phone or s_cid or ""))
+            if len(digits) >= 7 and digits not in known_phones:
+                known_phones.add(digits)
+                rows.append((idx_start, s_name or digits, digits, s_cid or f"{digits}@c.us"))
+                idx_start += 1
+                if len(rows) >= limit:
+                    break
     conn.close()
-    return rows
+    return rows[:limit]
 
 
 def sync_recent_wa_contacts(limit=100):
-    if not wa_is_configured():
-        return 0
-    base = f"{GREEN_API_HOST}/waInstance{GREEN_API_ID_INSTANCE}"
     synced = 0
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT DISTINCT sender_name, phone, chat_id FROM wa_events "
+            "WHERE chat_id NOT LIKE '%@g.us' ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        ev_rows = cur.fetchall()
+        conn.close()
+        for s_name, s_phone, s_cid in ev_rows:
+            digits = re.sub(r"\D", "", str(s_phone or str(s_cid or "").split("@")[0]))
+            if len(digits) >= 7 and upsert_contact(s_name or digits, digits, s_cid or f"{digits}@c.us"):
+                synced += 1
+    except Exception as e:
+        print(f"[WA events contact sync error] {e}")
+
+    if not wa_is_configured():
+        return synced
+    base = f"{GREEN_API_HOST}/waInstance{GREEN_API_ID_INSTANCE}"
     try:
         r = requests.get(f"{base}/getChats/{GREEN_API_TOKEN_INSTANCE}", timeout=12)
         if r.ok and isinstance(r.json(), list):
@@ -574,18 +607,27 @@ def wa_send_message(target_chat_id, text):
 def transcribe_voice_bytes(audio_bytes, mime_type="audio/ogg"):
     if not client or not audio_bytes:
         return ""
-    try:
-        resp = client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-                "Распознай голосовое сообщение на русском языке. Верни только чистый распознанный текст без лишних комментариев.",
-            ],
-        )
-        return (resp.text or "").strip()
-    except Exception as e:
-        print(f"[Voice transcribe error] {e}")
-        return ""
+    clean_mime = (mime_type or "audio/ogg").split(";")[0].strip() or "audio/ogg"
+    models_to_try = []
+    for m in ("gemini-2.5-flash", TEXT_MODEL):
+        if m and m not in models_to_try:
+            models_to_try.append(m)
+
+    for m_name in models_to_try:
+        try:
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
+                    "Распознай голосовое сообщение на русском языке. Верни только чистый распознанный текст без лишних комментариев.",
+                ],
+            )
+            txt = (resp.text or "").strip()
+            if txt:
+                return txt
+        except Exception as e:
+            print(f"[Voice transcribe error on {m_name}] {e}")
+    return ""
 
 
 def generate_image_bytes(prompt_text):
