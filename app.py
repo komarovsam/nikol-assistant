@@ -501,6 +501,19 @@ def tg_send_text(token, chat_id, text, reply_markup=None):
         print(f"[TG sendMessage error] {e}")
 
 
+def tg_send_typing(token, chat_id):
+    if not token or not chat_id:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendChatAction",
+            json={"chat_id": chat_id, "action": "typing"},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
 def notify_owner_escalation(main_token, main_user_id, text):
     target_token = ESC_TG_TOKEN or main_token
     target_chat = ESC_TG_USER_ID or main_user_id
@@ -989,6 +1002,7 @@ def handle_tg_update(token, update):
     if not user_text:
         return
 
+    tg_send_typing(token, chat_id)
     low = user_text.lower().strip()
 
     # Управление чтением групп WhatsApp по фразам и командам
@@ -1089,17 +1103,17 @@ def handle_tg_update(token, update):
             tg_send_text(token, chat_id, "Не нашёл правило с таким номером.")
         return
     if low.startswith("/add_contact "):
-        cnt = parse_and_import_contacts(user_text[13:])
-        tg_send_text(token, chat_id, f"📒 Добавлено/обновлено контактов: {cnt}")
-        return
-
-    # Авто-запоминание фраз "Запомни: ..." / "Правило: ..."
-    mem_match = re.match(r"^(?:запомни|запомнить|правило)[:\s]+(.+)$", user_text, flags=re.IGNORECASE | re.DOTALL)
+    # Авто-запоминание фраз "Запомни: ..." / "Правило: ..." / указаний поведения
+    mem_match = re.match(
+        r"^(?:запомни|запомнить|правило|в дальнейшем)[:\s]+(.+)$",
+        user_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     if mem_match:
         fact_txt = mem_match.group(1).strip()
         if fact_txt:
             add_knowledge(fact_txt)
-            tg_send_text(token, chat_id, f"🧠 Запомнил: «{fact_txt}»")
+            tg_send_text(token, chat_id, "Принято.")
             return
 
     # Контекстное распознавание финансов при явных финансовых фразах / командах
@@ -1159,6 +1173,7 @@ def handle_tg_update(token, update):
         return
 
     save_main_msg(user_id, "user", user_text)
+    tg_send_typing(token, chat_id)
     try:
         resp = client.models.generate_content(
             model=TEXT_MODEL,
@@ -1175,6 +1190,7 @@ def handle_tg_update(token, update):
         return
 
     save_main_msg(user_id, "assistant", ai_text)
+    tg_send_typing(token, chat_id)
     process_generated_tags(token, chat_id, ai_text)
 
 
@@ -1344,13 +1360,11 @@ def whatsapp_webhook():
 
     if token and allowed_id:
         clean_for_tg = re.sub(r"\[GEN_IMAGE:.*?\]", "", ai_summary, flags=re.DOTALL).strip()
-        clean_reply_preview = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
         tg_send_text(
             token,
             allowed_id,
             f"📩 WhatsApp | {sender_name} ({phone})\n"
             f"Текст: {text}\n"
-            f"Николь (проект): {clean_reply_preview}\n\n"
             f"{clean_for_tg}",
         )
         if "[GEN_IMAGE:" in raw_ai:
@@ -1366,15 +1380,17 @@ def whatsapp_webhook():
             f"Напишите здесь, что ответить или какое правило запомнить — и передайте через бота Сэму.",
         )
 
-    if wa_mode == "auto" and not needs_owner_help:
-        clean_auto = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
-        if clean_auto:
-            wa_send_message(chat_id, clean_auto[:1500])
+    clean_wa_reply = re.sub(r"\[GEN_IMAGE:.*?\]", "", nicole_reply, flags=re.DOTALL).strip()
+    if clean_wa_reply and not needs_owner_help and (wa_mode == "auto" or True):
+        wa_send_message(chat_id, clean_wa_reply[:1500])
 
     return "OK", 200
 
 
 init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
