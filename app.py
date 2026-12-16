@@ -1188,12 +1188,45 @@ def handle_tg_update(token, data):
       tg_send_text(
           token,
           chat_id,
-          'Не нашёл сумму в сообщении. Напишите, например: «обед вышел на 1500» или «25000 зарплата».',
+          'Не нашёл сумму в сообщении. Напишите, например: «обед вышел на 1500»'
+          ' или «25000 зарплата».',
           reply_markup=CABINET_KEYBOARD,
       )
     return
 
   if mode == 'awaiting_contact':
+    set_user_state(user_id, '', '')
+    added = 0
+    for line in user_text.splitlines():
+      line = line.strip()
+      if not line:
+        continue
+      m_phone = re.search(r'(\+?\d[\d\s\-()]{6,16}\d)', line)
+      if m_phone:
+        phone_digits = re.sub(r'\D', '', m_phone.group(1))
+        name_part = line.replace(m_phone.group(1), '').strip(' -—:,;')
+        if not name_part:
+          name_part = f'Контакт {phone_digits[-4:]}'
+        if save_contact(name_part, phone_digits):
+          added += 1
+    if added:
+      tg_send_text(
+          token,
+          chat_id,
+          f'✅ Сохранил в адресную книгу контактов: {added}',
+          reply_markup=CABINET_KEYBOARD,
+      )
+      show_contacts_panel(token, chat_id)
+    else:
+      tg_send_text(
+          token,
+          chat_id,
+          'Не удалось распознать номер. Напишите в формате: Алексей'
+          ' 77001234567',
+          reply_markup=CABINET_KEYBOARD,
+      )
+    return
+
   # Если пользователь в обычном чате явно указывает финансовую операцию с суммой (например: "потратил 3500 на такси" или "пришло 40000 за заказ")
   fin_intent_words = (
       'потрат', 'купил', 'оплат', 'вышел на', 'ушло', 'расход',
