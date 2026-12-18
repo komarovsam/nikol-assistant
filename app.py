@@ -46,6 +46,8 @@ DB_BACKUP_DIR = (os.getenv("DB_BACKUP_DIR") or os.path.join(os.path.dirname(os.p
 DB_BACKUP_INTERVAL = max(60, int(os.getenv("DB_BACKUP_INTERVAL", "300")))
 _last_db_backup = 0.0
 WA_WEEKLY_SYNC_INTERVAL = max(3600, int(os.getenv("WA_WEEKLY_SYNC_INTERVAL", str(7 * 24 * 3600))))
+WA_AUTO_SYNC_ON_START = (os.getenv("WA_AUTO_SYNC_ON_START") or "1").strip() == "1"
+WA_AUTO_SYNC_MINUTES = max(60, int(os.getenv("WA_AUTO_SYNC_MINUTES", "10080")))
 _last_wa_weekly_sync = 0.0
 _wa_sync_lock = threading.Lock()
 TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
@@ -250,8 +252,11 @@ def init_db():
             "wa_allow_all_chats": "1",
             "legacy_wa_autoreply": "1",
             "wa_facts_only_reports": "1",
-            "tg_mirror_delegated_to_tg": "0",
+            "wa_mirror_delegated_to_tg": "0",
             "wa_last_weekly_sync": "",
+            "last_wa_sender_chat_id": "",
+            "last_wa_sender_name": "",
+            "last_wa_sender_phone": "",
             "tg_voice_no_text_dup": "1",
         }
         for key, value in defaults.items():
@@ -419,9 +424,7 @@ def is_all_chats_target(target):
 def canonical_wa_chat_id(raw_chat_id):
     """Единая нормализация WhatsApp chatId (включая 8->7 для KZ/RU и сохранение @lid)."""
     s = (raw_chat_id or "").strip()
-    if not s:
-        return ""
-    if is_all_chats_target(s):
+    if not s or is_all_chats_target(s):
         return ""
     if "@lid" in s.lower():
         return s.lower()
@@ -458,9 +461,6 @@ def link_wa_chat_alias(alias_id, canonical_id):
     try:
         with db() as conn:
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
-            )
-            conn.execute(
                 "INSERT OR REPLACE INTO wa_chat_aliases(alias_id, canonical_id) VALUES (?, ?)",
                 (a, c),
             )
@@ -477,9 +477,6 @@ def resolve_wa_chat_aliases(chat_id):
         return list(candidates)
     try:
         with db() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
-            )
             rows = conn.execute(
                 "SELECT alias_id, canonical_id FROM wa_chat_aliases WHERE canonical_id = ? OR alias_id = ?",
                 (canon, raw.lower()),
@@ -994,8 +991,8 @@ def wa_fetch_recent_chats(limit=10):
         return []
 
 
-def wa_sync_contacts_and_messages(minutes=10080, force=False):
-    """Еженедельная синхронизация контактов и недавних входящих WhatsApp для контекста."""
+def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
+    """Автосинхронизация контактов и недавних входящих WhatsApp для контекста."""
     global _last_wa_weekly_sync
     if not wa_is_configured():
         return {"ok": False, "contacts": 0, "messages": 0}
@@ -1003,6 +1000,7 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
         return {"ok": False, "contacts": 0, "messages": 0}
     synced_contacts = 0
     synced_messages = 0
+    latest_sender = None
     try:
         now_ts = time.time()
         last_iso = get_setting("wa_last_weekly_sync", "")
@@ -1028,10 +1026,10 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
                         continue
                     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
                     name = (item.get("name") or item.get("contactName") or phone or cid).strip()
-                    upsert_contact(name, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_weekly_sync")
+                    upsert_contact(name, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_auto_sync")
                     synced_contacts += 1
         except Exception as exc:
-            print("[WA weekly sync contacts]", repr(exc))
+            print("[WA auto sync contacts]", repr(exc))
 
         try:
             rm = session.get(green_url("lastIncomingMessages"), params={"minutes": int(minutes)}, timeout=30)
@@ -1048,7 +1046,7 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
                         continue
                     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
                     label = (sender.get("senderName") or sender.get("senderContactName") or phone or cid).strip()
-                    upsert_contact(label, phone=phone, chat_id=cid, source="wa_weekly_sync")
+                    upsert_contact(label, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_auto_sync")
                     md = item.get("messageData") or {}
                     body = ((md.get("textMessageData") or {}).get("textMessage")
                             or (md.get("extendedTextMessageData") or {}).get("text")
@@ -1056,12 +1054,20 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
                     if body:
                         log_message("whatsapp", cid, label, "in", body)
                         synced_messages += 1
+                        latest_sender = (cid, label, phone)
         except Exception as exc:
-            print("[WA weekly sync messages]", repr(exc))
+            print("[WA auto sync messages]", repr(exc))
+
+        if latest_sender:
+            l_cid, l_label, l_phone = latest_sender
+            set_setting("last_wa_sender_chat_id", l_cid)
+            set_setting("last_wa_sender_name", l_label)
+            if l_phone:
+                set_setting("last_wa_sender_phone", l_phone)
 
         _last_wa_weekly_sync = time.time()
         set_setting("wa_last_weekly_sync", now_iso())
-        print(f"[WA weekly sync] contacts={synced_contacts} messages={synced_messages}")
+        print(f"[WA auto sync] contacts={synced_contacts} messages={synced_messages}")
         return {"ok": True, "contacts": synced_contacts, "messages": synced_messages}
     finally:
         _wa_sync_lock.release()
@@ -1069,10 +1075,17 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
 
 def _start_weekly_wa_sync_loop():
     def worker():
-        time.sleep(20)
+        if WA_AUTO_SYNC_ON_START and wa_is_configured():
+            try:
+                time.sleep(3)
+                wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=True)
+            except Exception as exc:
+                print("[WA startup sync]", repr(exc))
+        else:
+            time.sleep(20)
         while True:
             try:
-                wa_sync_contacts_and_messages(minutes=10080, force=False)
+                wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False)
             except Exception as exc:
                 print("[WA weekly sync loop]", repr(exc))
             time.sleep(3600)
@@ -1200,6 +1213,9 @@ def build_system_instruction(platform="telegram"):
     allow_all = get_setting("wa_allow_all_chats", "1") == "1"
     delegated = "все личные чаты" if allow_all else (", ".join(get_wa_delegated_chats()) or "нет")
     tasks = active_tasks_context()
+    last_wa_cid = get_setting("last_wa_sender_chat_id", "")
+    last_wa_name = get_setting("last_wa_sender_name", "")
+    last_wa_phone = get_setting("last_wa_sender_phone", "")
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         f"Ты — {name}, личный AI-ассистент и секретарь владельца ({user}).",
@@ -1207,6 +1223,7 @@ def build_system_instruction(platform="telegram"):
         f"Стиль общения: {style}. Пиши по-русски, без канцелярита и воды.",
         "У тебя есть доступ к веб-поиску для актуальных фактов (погода, курс, новости, время в регионах).",
         "Никогда не выдумывай факты, финансы, переписки и статусы.",
+        f"Последний входящий в WhatsApp: {last_wa_name or 'нет'} (chat_id: {last_wa_cid or 'нет'}, тел: {last_wa_phone or 'нет'}).",
         f"Контакты:\n{contact_context()}",
         f"Память и правила:\n{facts}",
         f"Активные поручения WhatsApp: {tasks}",
@@ -1785,7 +1802,7 @@ def handle_command(chat_id, text):
                      f"База: {os.path.abspath(DB_PATH)}")
         return True
     if low == "/sync_wa":
-        res = wa_sync_contacts_and_messages(minutes=10080, force=True)
+        res = wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=True)
         tg_send_text(chat_id, f"Синхронизация WA: контактов {res.get('contacts', 0)}, сообщений {res.get('messages', 0)}.")
         return True
     if low.startswith("/learn "):
@@ -2071,6 +2088,10 @@ def _process_whatsapp_payload(payload):
     is_first_time = not has_prior_wa_incoming(cid)
     logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
     log_message("whatsapp", cid, label, "in", logged_text)
+    set_setting("last_wa_sender_chat_id", cid)
+    set_setting("last_wa_sender_name", label)
+    if phone:
+        set_setting("last_wa_sender_phone", phone)
 
     aliases = resolve_wa_chat_aliases(cid)
     active_task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
@@ -2081,7 +2102,8 @@ def _process_whatsapp_payload(payload):
 
     if delegated and (active_task or legacy_autoreply):
         with typing_heartbeat("whatsapp", cid):
-            reply, err = ask_wa_delegated_reply(cid, label, text, image_b64=image_b64)
+            first_note = " (первое сообщение в новом чате, отвечай вежливо и по делу)" if is_first_time else ""
+            reply, err = ask_wa_delegated_reply(cid, label, f"{text}{first_note}", image_b64=image_b64)
             if err:
                 notify_owner(f"⚠️ Ошибка ответа Николь в WhatsApp ({label}): {err}")
                 return
