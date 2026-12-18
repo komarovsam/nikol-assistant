@@ -414,18 +414,18 @@ def tg_typing(chat_id):
 def tg_download_file(file_id):
     info = tg_api("getFile", payload={"file_id": file_id})
     if not info or not info.get("ok"):
-        return None
-    file_path = info["result"].get("file_path")
+        return None, ""
+    file_path = (info["result"].get("file_path") or "").strip()
     if not file_path:
-        return None
+        return None, ""
     url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
     try:
         r = requests.get(url, timeout=60)
         if r.status_code == 200:
-            return r.content
+            return r.content, os.path.basename(file_path)
     except Exception as e:
         print(f"[TG download error] {e}")
-    return None
+    return None, ""
 
 
 def main_keyboard():
@@ -512,24 +512,50 @@ def sync_wa_contacts(limit=200):
 
 # ---------------- AI ENGINE: OPENAI (PRIMARY) + GEMINI (FALLBACK) ----------------
 def openai_transcribe_audio(audio_bytes, filename="voice.ogg"):
-    if not OPENAI_API_KEY:
-        return ""
-    mime = "audio/ogg"
-    if filename.lower().endswith(".mp3"):
-        mime = "audio/mpeg"
-    elif filename.lower().endswith((".m4a", ".mp4")):
-        mime = "audio/mp4"
-    try:
-        files = {"file": (filename, audio_bytes, mime)}
-        data = {"model": "whisper-1"}
-        headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
-        r = requests.post("https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data, timeout=90)
-        if r.status_code == 200:
-            return (r.json().get("text") or "").strip()
-        print(f"[Whisper status] {r.status_code}: {r.text}")
-    except Exception as e:
-        print(f"[Whisper error] {e}")
-    return ""
+    if not OPENAI_API_KEY or not audio_bytes:
+        return "", "нет OPENAI_API_KEY или пустое аудио"
+
+    ext = os.path.splitext((filename or "voice.ogg").lower())[1]
+    mime_map = {
+        ".ogg": "audio/ogg",
+        ".oga": "audio/ogg",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".wav": "audio/wav",
+        ".webm": "audio/webm",
+    }
+    mime = mime_map.get(ext, "audio/ogg")
+    safe_name = filename if ext in mime_map else "voice.ogg"
+
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
+    models_to_try = ["whisper-1", "gpt-4o-mini-transcribe"]
+    last_err = ""
+
+    for model_name in models_to_try:
+        try:
+            files = {"file": (safe_name, audio_bytes, mime)}
+            data = {"model": model_name}
+            r = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers=headers,
+                files=files,
+                data=data,
+                timeout=90,
+            )
+            if r.status_code == 200:
+                text = (r.json().get("text") or "").strip()
+                if text:
+                    return text, ""
+                last_err = f"{model_name}: пустой текст"
+            else:
+                last_err = f"{model_name} [{r.status_code}]: {r.text[:250]}"
+                print(f"[Transcribe status] {last_err}")
+        except Exception as e:
+            last_err = f"{model_name} exception: {e}"
+            print(f"[Transcribe error] {last_err}")
+
+    return "", last_err
 
 
 def openai_generate_image(prompt):
@@ -743,7 +769,7 @@ def telegram_webhook():
         doc = msg.get("document") or {}
         fname = (doc.get("file_name") or "").lower()
         if fname.endswith(".vcf") or "vcard" in (doc.get("mime_type") or "").lower():
-            doc_bytes = tg_download_file(doc.get("file_id"))
+            doc_bytes, _ = tg_download_file(doc.get("file_id"))
             if doc_bytes:
                 imported = parse_vcf_contacts(doc_bytes.decode("utf-8", errors="ignore"))
                 tg_send_text(chat_id, f"📒 Импортировано контактов из файла: {imported}", reply_markup=main_keyboard())
@@ -757,18 +783,20 @@ def telegram_webhook():
         user_text = (msg.get("text") or "").strip()
     elif "voice" in msg or "audio" in msg:
         media = msg.get("voice") or msg.get("audio")
-        audio_bytes = tg_download_file(media.get("file_id"))
+        audio_bytes, dl_name = tg_download_file(media.get("file_id"))
         if audio_bytes:
-            fname = media.get("file_name") or ("voice.ogg" if "voice" in msg else "audio.mp3")
-            user_text = openai_transcribe_audio(audio_bytes, filename=fname)
+            fname = media.get("file_name") or dl_name or ("voice.ogg" if "voice" in msg else "audio.mp3")
+            user_text, tr_err = openai_transcribe_audio(audio_bytes, filename=fname)
             if user_text:
                 tg_send_text(chat_id, f"🎙 Распознано: «{user_text}»")
             else:
-                tg_send_text(chat_id, "⚠️ Не удалось распознать голосовое через Whisper (проверьте OPENAI_API_KEY и баланс).")
+                tg_send_text(chat_id, f"⚠️ Не удалось распознать голосовое: {tr_err}")
+        else:
+            tg_send_text(chat_id, "⚠️ Не удалось скачать аудиофайл из Telegram.")
     elif "photo" in msg:
         photos = msg.get("photo") or []
         if photos:
-            img_bytes = tg_download_file(photos[-1].get("file_id"))
+            img_bytes, _ = tg_download_file(photos[-1].get("file_id"))
             if img_bytes:
                 photo_b64 = base64.b64encode(img_bytes).decode("utf-8")
         user_text = (msg.get("caption") or "Опиши это изображение и выполни задачу, если она есть.").strip()
