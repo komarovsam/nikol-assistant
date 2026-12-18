@@ -113,9 +113,8 @@ def restore_database_from_bytes(raw_bytes):
     parent = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(parent, exist_ok=True)
     fd, temp_path = tempfile.mkstemp(prefix="nikol_restore_", suffix=".sqlite3", dir=parent)
-    os.close(fd)
     try:
-        with open(temp_path, "wb") as f:
+        with os.fdopen(fd, "wb") as f:
             f.write(raw_bytes)
         check = sqlite3.connect(temp_path, timeout=20)
         try:
@@ -362,7 +361,7 @@ def resolve_contact_chat(target):
     if len(unique) == 1:
         return unique[0][1], ""
     if len(unique) > 1:
-        return "", "Нашла несколько совпадений: " + ", ".join(f"{n} ({c.split('@')[0]})" for n,c in unique)
+        return "", "Нашла несколько совпадений: " + ", ".join(f"{n} ({c.split('@')[0]})" for n, c in unique)
     return "", "Не нашла этот контакт. Сначала сохрани его номер в Николь или укажи номер WhatsApp."
 
 
@@ -391,7 +390,6 @@ def finish_wa_task(task_id, summary=""):
                      ((summary or "Задача завершена")[:2000], now_iso(), int(task_id)))
 
 
-
 def pause_wa_task(task_id):
     with db() as conn:
         conn.execute("UPDATE wa_tasks SET status='waiting_owner',updated_at=? WHERE id=? AND status='active'",
@@ -408,7 +406,6 @@ def cancel_wa_task(chat_id):
         cur = conn.execute("UPDATE wa_tasks SET status='cancelled',updated_at=? WHERE chat_id=? AND status='active'",
                            (now_iso(), normalize_wa_chat_id(chat_id)))
         return cur.rowcount
-
 
 
 def add_wa_task_guidance(chat_id, instruction):
@@ -602,7 +599,6 @@ def typing_heartbeat(platform, chat_id):
 def tg_send_text(chat_id, text, keyboard=False):
     if not text:
         return
-    # Сохраняем ответы Николь в журнале Telegram, включая ответы на кнопки.
     try:
         log_message("telegram", str(chat_id), "Николь", "out", str(text))
     except Exception as exc:
@@ -690,7 +686,6 @@ def wa_send_humanlike(chat_id, text):
     if not clean:
         return False, "Пустое сообщение."
     wa_show_typing(chat_id)
-    # Небольшая естественная пауза; индикатор Green-API виден до 20 секунд.
     delay = min(8.0, max(2.0, len(clean) / 110.0))
     time.sleep(delay)
     return wa_send_message(chat_id, clean)
@@ -698,7 +693,6 @@ def wa_send_humanlike(chat_id, text):
 
 def wa_send_message(chat_id, text):
     cid = (chat_id or "").strip()
-    # Запрет групп не зависит от аргументов модели и не может быть переопределён.
     if cid.endswith("@g.us"):
         return False, "Отправка в группы WhatsApp запрещена."
     cid = normalize_wa_chat_id(cid)
@@ -836,7 +830,7 @@ def build_system_instruction(platform="telegram"):
 """
 
 
-def openai_chat(platform, chat_id, user_text, image_b64=""):
+def openai_chat(platform, chat_id, user_text, image_b64="", image_mime="image/jpeg"):
     history = get_recent_messages(platform, chat_id)
     if history and history[-1]["direction"] == "in" and history[-1]["text"] == (user_text or "[изображение/вложение]"):
         history = history[:-1]
@@ -947,7 +941,6 @@ def extract_tag(text, tag):
             return (text[:match.start()] + text[close + 1:]).strip(), obj
     except Exception:
         pass
-    # Для простых текстовых тегов, например LEARN и VOICE.
     close = text.find("]", start)
     if close >= 0:
         return (text[:match.start()] + text[close + 1:]).strip(), text[start:close].strip()
@@ -1065,7 +1058,6 @@ def process_tags(raw, tg_chat_id, force_voice=False):
                     tg_send_text(tg_chat_id, "Не удалось сохранить финансовую запись.")
             elif tag == "SEND_WA":
                 cid, message = obj.get("chat_id") or obj.get("phone"), obj.get("text")
-                # Автоматическая отправка разрешена только после отдельного разрешения чата.
                 normalized = normalize_wa_chat_id(cid or "")
                 if normalized in get_wa_delegated_chats() and message:
                     ok, error = wa_send_message(normalized, message)
@@ -1088,7 +1080,6 @@ def process_tags(raw, tg_chat_id, force_voice=False):
 # TELEGRAM HANDLER
 # =============================================================================
 def authorized_telegram(user_id):
-    # Fail-closed: без заданного ID бот не обслуживает личные сообщения.
     return bool(TELEGRAM_ALLOWED_USER_ID and str(user_id) == TELEGRAM_ALLOWED_USER_ID)
 
 
@@ -1120,6 +1111,7 @@ def handle_telegram_update(update):
 
     text = (msg.get("text") or msg.get("caption") or "").strip()
     image_b64 = ""
+    image_mime = "image/jpeg"
     force_voice = False
 
     if msg.get("document"):
@@ -1139,7 +1131,6 @@ def handle_telegram_update(update):
                     upsert_contact(item["name"], phone, role_note=item["note"], source="vcf")
             tg_send_text(chat_id, f"Импортировано контактов: {len(parsed)}.")
             return
-        ext = os.path.splitext(filename or "")[1].lower()
         preview = extract_document_text(content, filename or "document", doc.get("mime_type", ""))
         if not preview:
             tg_send_text(chat_id, f"Файл {filename} получен, но его формат пока не поддерживается.")
@@ -1166,8 +1157,6 @@ def handle_telegram_update(update):
     if not text and not image_b64:
         return
 
-    # Команды и обычные сообщения владельца сохраняются до обработки,
-    # в том числе команды-кнопки с ранним выходом из функции.
     log_owner_command(chat_id, text or "[изображение/вложение]")
     log_message("telegram", chat_id, full_name, "in", text or "[изображение/вложение]")
 
@@ -1237,7 +1226,7 @@ def handle_telegram_update(update):
         return
 
     with typing_heartbeat("telegram", chat_id):
-        reply, error = openai_chat("telegram", chat_id, text, image_b64)
+        reply, error = openai_chat("telegram", chat_id, text, image_b64, image_mime)
         if error:
             tg_send_text(chat_id, error)
             return
@@ -1345,7 +1334,6 @@ def ask_wa_delegated_reply(chat_id, label, body, image_b64="", image_mime="image
     raw = response_text(data)
     image = None
     doc = None
-    # В разрешённом чате поддерживаются генерация картинки/документа, но не отправка в другие чаты.
     while True:
         raw2, value = extract_tag(raw, "GEN_IMAGE")
         if raw2 == raw:
@@ -1359,8 +1347,9 @@ def ask_wa_delegated_reply(chat_id, label, body, image_b64="", image_mime="image
             break
         raw = raw2
         if isinstance(value, dict):
-            doc = make_document(value.get("title", "Документ"),
-                                value.get("content", ""), value.get("format", "txt")) + (None,)
+            content, filename = make_document(value.get("title", "Документ"),
+                                              value.get("content", ""), value.get("format", "txt"))
+            doc = (content, filename)
     return raw.strip(), image, doc
 
 
@@ -1397,8 +1386,6 @@ def whatsapp_webhook():
     if data.get("typeWebhook") != "incomingMessageReceived":
         return jsonify({"status": "ignored"})
 
-    # Не обрабатываем собственные сообщения. Входящие события Green-API обычно
-    # содержат senderData и idMessage; fromMe дополнительно проверяется, если есть.
     sender = data.get("senderData") or {}
     msg_data = data.get("messageData") or {}
     chat_id = (sender.get("chatId") or "").strip()
@@ -1506,7 +1493,7 @@ def whatsapp_webhook():
             if image:
                 wa_send_file(cid, image, "image.png", "Готово.")
             if document:
-                doc_bytes, doc_name, _ = document
+                doc_bytes, doc_name = document
                 wa_send_file(cid, doc_bytes, doc_name, "Готово.")
             if TELEGRAM_ALLOWED_USER_ID:
                 if task_result and active_task:
