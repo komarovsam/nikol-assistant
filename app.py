@@ -1873,6 +1873,27 @@ def process_telegram_update(update):
                 tg_send_text(chat_id, final, keyboard=True)
         else:
             tg_send_text(chat_id, final, keyboard=True)
+
+
+def verify_webhook_secret(expected):
+    if not expected:
+        return True
+    provided = (
+        request.headers.get("X-Webhook-Secret")
+        or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        or request.args.get("secret", "")
+    )
+    return hmac.compare_digest(provided, expected)
+
+
+def _process_whatsapp_payload(payload):
+    if not isinstance(payload, dict):
+        return
+    event_type = payload.get("typeWebhook") or ""
+    if event_type not in ("incomingMessageReceived", "editedMessage"):
+        return
+    msg_id = str(payload.get("idMessage") or "")
+    ts = str(payload.get("timestamp") or "")
     dedupe_key = f"wa:{event_type}:{msg_id}:{ts}" if event_type == "editedMessage" else f"wa:{msg_id}"
     if msg_id and not mark_update_once(dedupe_key):
         return
