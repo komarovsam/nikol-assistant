@@ -9,7 +9,7 @@ from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
-# Конфигурация через переменные окружения (локально или Render)
+# Конфигурация через переменные окружения (Render или локально)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_ALLOWED_USER_ID = os.getenv("TELEGRAM_ALLOWED_USER_ID", "").strip()
 
@@ -19,9 +19,6 @@ OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1").strip()
 OPENAI_TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = os.getenv("OPENAI_TTS_VOICE", "nova").strip()
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-
 GREEN_API_ID_INSTANCE = os.getenv("GREEN_API_ID_INSTANCE", "").strip()
 GREEN_API_TOKEN_INSTANCE = os.getenv("GREEN_API_TOKEN_INSTANCE", "").strip()
 
@@ -29,6 +26,7 @@ DB_PATH = os.getenv("DB_PATH", "nikol_assistant.db").strip()
 
 
 def normalize_phone(phone):
+    """Нормализует номер телефона (8705... -> 7705...)."""
     digits = re.sub(r"\D", "", str(phone or ""))
     if len(digits) == 11 and digits.startswith("8"):
         digits = "7" + digits[1:]
@@ -36,6 +34,7 @@ def normalize_phone(phone):
 
 
 def normalize_wa_chat_id(chat_id):
+    """Приводит chat_id WhatsApp к формату 7XXXXXXXXXX@c.us (группы @g.us сохраняет)."""
     raw = str(chat_id or "").strip()
     if not raw:
         return ""
@@ -49,6 +48,7 @@ def normalize_wa_chat_id(chat_id):
 
 
 def init_db():
+    """Инициализирует SQLite таблицы и безопасные миграции."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 
@@ -303,6 +303,7 @@ def format_contact_label(phone="", chat_id="", fallback_name=""):
 
 
 def summarize_wa_incoming(label, text_msg):
+    """Формирует краткое резюме входящего сообщения WhatsApp без дублирования текста."""
     if not OPENAI_API_KEY:
         return f"💬 {label}: {text_msg[:220]}"
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
@@ -451,42 +452,37 @@ def build_system_instruction():
     facts_text = "\n".join(f"- #{f[0]}: {f[1]}" for f in facts) if facts else "- Особых правил пока нет"
     contacts_text = build_contacts_and_roles_context()
 
-    return f"""Ты — {assistant_name}, персональный ИИ-ассистент и помощница пользователя по имени {user_name}.
-Стиль в Telegram: {tg_style}.
-Общайся как живой, умный человек — без отчётов о распознавании речи, без технических статусов вроде «Отправлено в WhatsApp...» и без лишней воды.
-
-ПОЛНОЕ УПРАВЛЕНИЕ ЧЕРЕЗ TELEGRAM:
-- Ты сама управляешь своими правилами, стилем общения, памятью и контактами по командам {user_name} в Telegram.
-- Если {user_name} просит что-то отменить, удалить или забыть из правил/памяти — используй [FORGET: запрос или id].
-- Если {user_name} просит изменить стиль общения — используй [SET_STYLE: {{"wa_style": "...", "tg_style": "..."}}].
-- Если {user_name} просит удалить контакт — используй [DELETE_CONTACT: имя или номер].
-- Если {user_name} сообщает новые факты/правила — используй [LEARN: ...].
-
-ЖЁСТКИЕ ПРАВИЛА WHATSAPP:
-1. НИКОГДА не отвечай на входящие сообщения в WhatsApp сама.
-2. СТРОГО ЗАПРЕЩЕНО отправлять сообщения в группы WhatsApp (@g.us).
-3. В личные чаты WhatsApp пиши ТОЛЬКО после прямого разрешения {user_name} в Telegram.
-4. Номера РФ/РК приводи к формату 7XXXXXXXXXX@c.us.
-
-Стиль в WhatsApp: {wa_style}.
-Память и правила:
-{facts_text}
-
-Единая база контактов:
-{contacts_text}
-
-Специальные теги в конце ответа:
-- [SEND_WA: {{"chat_id": "77058882509@c.us", "text": "текст"}}]
-- [GEN_IMAGE: описание картинки]
-- [GEN_DOC: {"title": "Название", "format": "txt|md|csv", "content": "текст"}]
-- [VOICE: текст для голосового ответа]
-- [FINANCE: {"kind": "expense", "amount": 5000, "currency": "KZT", "category": "общее", "note": ""}]
-- [SAVE_CONTACT: {{"name": "Имя", "phone": "77058882509", "tg_username": "", "tg_user_id": "", "source": "tg", "role_note": ""}}]
-- [DELETE_CONTACT: имя или номер]
-- [LEARN: факт или правило]
-- [FORGET: текст или id]
-- [SET_STYLE: {{"wa_style": "...", "tg_style": "..."}}]
-"""
+    return (
+        f"Ты — {assistant_name}, персональный ИИ-ассистент и помощница пользователя по имени {user_name}.\n"
+        f"Стиль в Telegram: {tg_style}.\n"
+        "Общайся как живой, умный человек — без отчётов о распознавании речи, без технических статусов вроде "
+        "«Отправлено в WhatsApp...» и без лишней воды.\n\n"
+        "ПОЛНОЕ УПРАВЛЕНИЕ ЧЕРЕЗ TELEGRAM:\n"
+        f"- Ты сама управляешь своими правилами, стилем общения, памятью и контактами по командам {user_name} в Telegram.\n"
+        f"- Если {user_name} просит что-то отменить, удалить или забыть из правил/памяти — используй [FORGET: запрос или id].\n"
+        f"- Если {user_name} просит изменить стиль общения — используй [SET_STYLE: {{\"wa_style\": \"...\", \"tg_style\": \"...\"}}].\n"
+        f"- Если {user_name} просит удалить контакт — используй [DELETE_CONTACT: имя или номер].\n"
+        f"- Если {user_name} сообщает новые факты/правила — используй [LEARN: ...].\n\n"
+        "ЖЁСТКИЕ ПРАВИЛА WHATSAPP:\n"
+        "1. НИКОГДА не отвечай на входящие сообщения в WhatsApp сама.\n"
+        "2. СТРОГО ЗАПРЕЩЕНО отправлять сообщения в группы WhatsApp (@g.us).\n"
+        f"3. В личные чаты WhatsApp пиши ТОЛЬКО после прямого разрешения {user_name} в Telegram.\n"
+        "4. Номера РФ/РК приводи к формату 7XXXXXXXXXX@c.us.\n\n"
+        f"Стиль в WhatsApp: {wa_style}.\n"
+        f"Память и правила:\n{facts_text}\n\n"
+        f"Единая база контактов:\n{contacts_text}\n\n"
+        "Специальные теги в конце ответа:\n"
+        '- [SEND_WA: {"chat_id": "77058882509@c.us", "text": "текст"}]\n'
+        "- [GEN_IMAGE: описание картинки]\n"
+        '- [GEN_DOC: {"title": "Название", "format": "txt|md|csv", "content": "текст"}]\n'
+        "- [VOICE: текст для голосового ответа]\n"
+        '- [FINANCE: {"kind": "expense", "amount": 5000, "currency": "KZT", "category": "общее", "note": ""}]\n'
+        '- [SAVE_CONTACT: {"name": "Имя", "phone": "77058882509", "tg_username": "", "tg_user_id": "", "source": "tg", "role_note": ""}]\n'
+        "- [DELETE_CONTACT: имя или номер]\n"
+        "- [LEARN: факт или правило]\n"
+        "- [FORGET: текст или id]\n"
+        '- [SET_STYLE: {"wa_style": "...", "tg_style": "..."}]\n'
+    )
 
 
 def tg_api(method, payload=None, files=None, data=None):
@@ -699,7 +695,6 @@ def openai_generate_document_bytes(title, content_text, fmt="txt"):
 
 
 def openai_generate_voice_mp3(text):
-    """Генерирует голосовое сообщение (MP3) через OpenAI TTS."""
     clean = (text or "").strip()
     if not OPENAI_API_KEY or not clean:
         return None
@@ -766,7 +761,6 @@ def ask_ai(user_prompt, image_b64=""):
 
 
 def auto_learn_from_telegram(user_text):
-    """Резервное самообучение: фиксирует явные правила/факты и отмену без ручных тегов."""
     txt = (user_text or "").strip()
     if not txt or txt.startswith("/") or len(txt) < 4:
         return
@@ -797,6 +791,36 @@ def auto_learn_from_telegram(user_text):
         add_knowledge(txt)
 
 
+def extract_json_tags(text, tag_name, handler):
+    """Безопасно извлекает и обрабатывает теги вида [TAG: {...}] с поддержкой вложенных скобок."""
+    decoder = json.JSONDecoder()
+    marker = f"[{tag_name}:"
+    out_parts = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find(marker, idx)
+        if pos == -1:
+            out_parts.append(text[idx:])
+            break
+        out_parts.append(text[idx:pos])
+        brace_pos = text.find("{", pos + len(marker))
+        if brace_pos == -1:
+            out_parts.append(text[pos : pos + len(marker)])
+            idx = pos + len(marker)
+            continue
+        try:
+            obj, end_offset = decoder.raw_decode(text[brace_pos:])
+            close_bracket = text.find("]", brace_pos + end_offset)
+            handler(obj)
+            idx = (close_bracket + 1) if close_bracket != -1 else (brace_pos + end_offset)
+        except Exception as e:
+            print(f"[{tag_name} parse error] {e}")
+            out_parts.append(text[pos : pos + len(marker)])
+            idx = pos + len(marker)
+    return "".join(out_parts).strip()
+
+
 def process_generated_tags(raw_text, tg_chat_id):
     if not raw_text:
         return ""
@@ -810,20 +834,17 @@ def process_generated_tags(raw_text, tg_chat_id):
         remove_knowledge_by_query(m.group(1).strip())
     text = re.sub(r"\[FORGET:\s*.+?\s*\]", "", text, flags=re.DOTALL).strip()
 
-    for m in re.finditer(r"\[SET_STYLE:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
-        try:
-            obj = json.loads(m.group(1))
+    def handle_style(obj):
+        if isinstance(obj, dict):
             if obj.get("wa_style"):
                 set_setting("wa_style", obj["wa_style"])
             if obj.get("tg_style"):
                 set_setting("tg_style", obj["tg_style"])
-        except Exception as e:
-            print(f"[SET_STYLE error] {e}")
-    text = re.sub(r"\[SET_STYLE:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
 
-    for m in re.finditer(r"\[SAVE_CONTACT:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
-        try:
-            obj = json.loads(m.group(1))
+    text = extract_json_tags(text, "SET_STYLE", handle_style)
+
+    def handle_save_contact(obj):
+        if isinstance(obj, dict):
             upsert_contact(
                 obj.get("name", ""),
                 obj.get("phone", ""),
@@ -833,17 +854,15 @@ def process_generated_tags(raw_text, tg_chat_id):
                 tg_username=obj.get("tg_username", ""),
                 source=obj.get("source", "tg"),
             )
-        except Exception as e:
-            print(f"[SAVE_CONTACT error] {e}")
-    text = re.sub(r"\[SAVE_CONTACT:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
+
+    text = extract_json_tags(text, "SAVE_CONTACT", handle_save_contact)
 
     for m in re.finditer(r"\[DELETE_CONTACT:\s*(.+?)\s*\]", text, flags=re.DOTALL):
         delete_contact_by_query(m.group(1).strip())
     text = re.sub(r"\[DELETE_CONTACT:\s*.+?\s*\]", "", text, flags=re.DOTALL).strip()
 
-    for m in re.finditer(r"\[FINANCE:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
-        try:
-            obj = json.loads(m.group(1))
+    def handle_finance(obj):
+        if isinstance(obj, dict):
             add_finance(
                 obj.get("kind", "expense"),
                 obj.get("amount", 0),
@@ -851,9 +870,8 @@ def process_generated_tags(raw_text, tg_chat_id):
                 obj.get("category", "общее"),
                 obj.get("note", ""),
             )
-        except Exception as e:
-            print(f"[FINANCE error] {e}")
-    text = re.sub(r"\[FINANCE:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
+
+    text = extract_json_tags(text, "FINANCE", handle_finance)
 
     if "[READ_WA_GROUPS]" in text:
         text = text.replace("[READ_WA_GROUPS]", "").strip()
@@ -882,26 +900,25 @@ def process_generated_tags(raw_text, tg_chat_id):
                     os.remove(tmp_path)
     text = re.sub(r"\[GEN_IMAGE:\s*.+?\s*\]", "", text, flags=re.DOTALL).strip()
 
-    for m in re.finditer(r"\[GEN_DOC:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
+    def handle_gen_doc(obj):
+        if not isinstance(obj, dict):
+            return
+        doc_bytes, doc_filename, doc_mime = openai_generate_document_bytes(
+            obj.get("title") or "Документ",
+            obj.get("content") or "",
+            fmt=obj.get("format") or "txt",
+        )
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(doc_bytes)
+            tmp_path = tmp.name
         try:
-            obj = json.loads(m.group(1))
-            doc_bytes, doc_filename, doc_mime = openai_generate_document_bytes(
-                obj.get("title") or "Документ",
-                obj.get("content") or "",
-                fmt=obj.get("format") or "txt",
-            )
-            with tempfile.NamedTemporaryFile(delete=False) as tmp:
-                tmp.write(doc_bytes)
-                tmp_path = tmp.name
-            try:
-                with open(tmp_path, "rb") as f:
-                    tg_api("sendDocument", data={"chat_id": str(tg_chat_id), "caption": f"📄 {doc_filename}"}, files={"document": (doc_filename, f, doc_mime)})
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-        except Exception as e:
-            tg_send_text(tg_chat_id, f"⚠️ Ошибка документа: {e}")
-    text = re.sub(r"\[GEN_DOC:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
+            with open(tmp_path, "rb") as f:
+                tg_api("sendDocument", data={"chat_id": str(tg_chat_id), "caption": f"📄 {doc_filename}"}, files={"document": (doc_filename, f, doc_mime)})
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    text = extract_json_tags(text, "GEN_DOC", handle_gen_doc)
 
     for m in re.finditer(r"\[VOICE:\s*(.+?)\s*\]", text, flags=re.DOTALL):
         voice_bytes = openai_generate_voice_mp3(m.group(1).strip())
@@ -909,27 +926,26 @@ def process_generated_tags(raw_text, tg_chat_id):
             tg_send_voice(tg_chat_id, voice_bytes)
     text = re.sub(r"\[VOICE:\s*.+?\s*\]", "", text, flags=re.DOTALL).strip()
 
-    for m in re.finditer(r"\[SEND_WA:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
-        try:
-            obj = json.loads(m.group(1))
-            chat_id = (obj.get("chat_id") or "").strip()
-            msg_text = (obj.get("text") or "").strip()
-            if "@g.us" in chat_id:
-                tg_send_text(tg_chat_id, "⛔ Отправка в группы WhatsApp заблокирована.")
-                continue
-            ok, status = wa_send_message(chat_id, msg_text, allow_group=False)
-            if not ok:
-                tg_send_text(tg_chat_id, f"⚠️ {status}")
-        except Exception as e:
-            tg_send_text(tg_chat_id, f"⚠️ Ошибка SEND_WA: {e}")
-    text = re.sub(r"\[SEND_WA:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
+    def handle_send_wa(obj):
+        if not isinstance(obj, dict):
+            return
+        chat_id = (obj.get("chat_id") or "").strip()
+        msg_text = (obj.get("text") or "").strip()
+        if "@g.us" in chat_id:
+            tg_send_text(tg_chat_id, "⛔ Отправка в группы WhatsApp заблокирована.")
+            return
+        ok, status = wa_send_message(chat_id, msg_text, allow_group=False)
+        if not ok:
+            tg_send_text(tg_chat_id, f"⚠️ {status}")
+
+    text = extract_json_tags(text, "SEND_WA", handle_send_wa)
 
     return text
 
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "ok", "assistant": get_setting("assistant_name", "Николь"), "mode": "local_or_cloud"})
+    return jsonify({"status": "ok", "assistant": get_setting("assistant_name", "Николь"), "mode": "cloud_webhook"})
 
 
 @app.route("/telegram-webhook", methods=["POST"])
@@ -947,104 +963,109 @@ def telegram_webhook():
     if TELEGRAM_ALLOWED_USER_ID and user_id != TELEGRAM_ALLOWED_USER_ID:
         return jsonify({"ok": True})
 
-    if from_user:
-        full_tg_name = " ".join(p for p in [from_user.get("first_name", ""), from_user.get("last_name", "")] if p).strip()
-        upsert_contact(full_tg_name or from_user.get("username", ""), "", tg_user_id=user_id, tg_username=str(from_user.get("username", "")), source="tg")
+    try:
+        if from_user:
+            full_tg_name = " ".join(p for p in [from_user.get("first_name", ""), from_user.get("last_name", "")] if p).strip()
+            upsert_contact(full_tg_name or from_user.get("username", ""), "", tg_user_id=user_id, tg_username=str(from_user.get("username", "")), source="tg")
 
-    if "contact" in msg:
-        c = msg.get("contact") or {}
-        c_name = " ".join(p for p in [c.get("first_name", ""), c.get("last_name", "")] if p).strip()
-        c_phone = c.get("phone_number", "")
-        if upsert_contact(c_name, c_phone, tg_user_id=str(c.get("user_id") or ""), source="tg_shared"):
-            tg_send_text(chat_id, f"📒 Контакт сохранён: {c_name or c_phone}", reply_markup=main_keyboard())
-        return jsonify({"ok": True})
-
-    if "document" in msg:
-        doc = msg.get("document") or {}
-        fname = (doc.get("file_name") or "").lower()
-        if fname.endswith(".vcf") or "vcard" in (doc.get("mime_type") or "").lower():
-            doc_bytes, _ = tg_download_file(doc.get("file_id"))
-            if doc_bytes:
-                imported = parse_vcf_contacts(doc_bytes.decode("utf-8", errors="ignore"))
-                tg_send_text(chat_id, f"📒 Импортировано контактов: {imported}", reply_markup=main_keyboard())
+        if "contact" in msg:
+            c = msg.get("contact") or {}
+            c_name = " ".join(p for p in [c.get("first_name", ""), c.get("last_name", "")] if p).strip()
+            c_phone = c.get("phone_number", "")
+            if upsert_contact(c_name, c_phone, tg_user_id=str(c.get("user_id") or ""), source="tg_shared"):
+                tg_send_text(chat_id, f"📒 Контакт сохранён: {c_name or c_phone}", reply_markup=main_keyboard())
             return jsonify({"ok": True})
 
-    tg_typing(chat_id)
-    user_text = ""
-    photo_b64 = ""
+        if "document" in msg:
+            doc = msg.get("document") or {}
+            fname = (doc.get("file_name") or "").lower()
+            if fname.endswith(".vcf") or "vcard" in (doc.get("mime_type") or "").lower():
+                doc_bytes, _ = tg_download_file(doc.get("file_id"))
+                if doc_bytes:
+                    imported = parse_vcf_contacts(doc_bytes.decode("utf-8", errors="ignore"))
+                    tg_send_text(chat_id, f"📒 Импортировано контактов: {imported}", reply_markup=main_keyboard())
+                return jsonify({"ok": True})
 
-    if "text" in msg:
-        user_text = (msg.get("text") or "").strip()
-    elif "voice" in msg or "audio" in msg:
-        media = msg.get("voice") or msg.get("audio")
-        audio_bytes, dl_name = tg_download_file(media.get("file_id"))
-        if audio_bytes:
-            fname = media.get("file_name") or dl_name or ("voice.ogg" if "voice" in msg else "audio.mp3")
-            user_text, _ = openai_transcribe_audio(audio_bytes, filename=fname)
-    elif "photo" in msg:
-        photos = msg.get("photo") or []
-        if photos:
-            img_bytes, _ = tg_download_file(photos[-1].get("file_id"))
-            if img_bytes:
-                photo_b64 = base64.b64encode(img_bytes).decode("utf-8")
-        user_text = (msg.get("caption") or "Опиши это изображение.").strip()
+        tg_typing(chat_id)
+        user_text = ""
+        photo_b64 = ""
 
-    if not user_text and not photo_b64:
-        return jsonify({"ok": True})
+        if "text" in msg:
+            user_text = (msg.get("text") or "").strip()
+        elif "voice" in msg or "audio" in msg:
+            media = msg.get("voice") or msg.get("audio")
+            audio_bytes, dl_name = tg_download_file(media.get("file_id"))
+            if audio_bytes:
+                fname = media.get("file_name") or dl_name or ("voice.ogg" if "voice" in msg else "audio.mp3")
+                user_text, _ = openai_transcribe_audio(audio_bytes, filename=fname)
+        elif "photo" in msg:
+            photos = msg.get("photo") or []
+            if photos:
+                img_bytes, _ = tg_download_file(photos[-1].get("file_id"))
+                if img_bytes:
+                    photo_b64 = base64.b64encode(img_bytes).decode("utf-8")
+            user_text = (msg.get("caption") or "Опиши это изображение.").strip()
 
-    log_message("telegram", chat_id, from_user.get("first_name", "Пользователь"), "in", user_text or "[фото]")
+        if not user_text and not photo_b64:
+            return jsonify({"ok": True})
 
-    if user_text == "/start":
-        tg_send_text(chat_id, "Привет! Я Николь. Управляйте мной, памятью, стилем и WhatsApp прямо здесь.", reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        log_message("telegram", chat_id, from_user.get("first_name", "Пользователь"), "in", user_text or "[фото]")
 
-    if user_text == "📊 Сводка":
-        rows = get_finance_summary()
-        lines = [f"{k}: {v:.2f} {c}" for k, c, v in rows]
-        tg_send_text(chat_id, "📊 Финансовая сводка:\n" + ("\n".join(lines) if lines else "Записей пока нет."), reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        if user_text == "/start":
+            tg_send_text(chat_id, "Привет! Я Николь. Управляйте мной, памятью, стилем и WhatsApp прямо здесь.", reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    if user_text == "💬 Последние WA":
-        rows = get_recent_messages(platform="whatsapp", limit=10)
-        lines = [f"[{d}] {s}: {t[:140]}" for _, _, s, d, t, _ in rows]
-        tg_send_text(chat_id, "💬 Последние WA:\n" + ("\n".join(lines) if lines else "Пока пусто."), reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        if user_text == "📊 Сводка":
+            rows = get_finance_summary()
+            lines = [f"{k}: {v:.2f} {c}" for k, c, v in rows]
+            tg_send_text(chat_id, "📊 Финансовая сводка:\n" + ("\n".join(lines) if lines else "Записей пока нет."), reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    if user_text == "📒 Контакты":
-        synced = sync_wa_contacts(limit=200)
-        contacts = get_all_contacts(limit=200)
-        lines = [f"• {c[1]} — {c[2]} {('(' + c[7] + ')') if c[7] else ''}" for c in contacts[:40]]
-        tg_send_text(chat_id, f"📒 Контакты (WA sync: {synced}, всего: {len(contacts)}):\n" + ("\n".join(lines) if lines else "Пусто."), reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        if user_text == "💬 Последние WA":
+            rows = get_recent_messages(platform="whatsapp", limit=10)
+            lines = [f"[{d}] {s}: {t[:140]}" for _, _, s, d, t, _ in rows]
+            tg_send_text(chat_id, "💬 Последние WA:\n" + ("\n".join(lines) if lines else "Пока пусто."), reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    if user_text == "🧠 Память":
-        facts = get_all_knowledge()
-        lines = [f"• #{f[0]}: {f[1]}" for f in facts[:30]]
-        tg_send_text(chat_id, "🧠 Память и правила:\n" + ("\n".join(lines) if lines else "Пока пусто."), reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        if user_text == "📒 Контакты":
+            synced = sync_wa_contacts(limit=200)
+            contacts = get_all_contacts(limit=200)
+            lines = [f"• {c[1]} — {c[2]} {('(' + c[7] + ')') if c[7] else ''}" for c in contacts[:40]]
+            tg_send_text(chat_id, f"📒 Контакты (WA sync: {synced}, всего: {len(contacts)}):\n" + ("\n".join(lines) if lines else "Пусто."), reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    if user_text == "⚙️ Настройки и Статус":
-        status_txt = (
-            f"⚙️ Николь:\n"
-            f"• Модель: {OPENAI_MODEL}\n"
-            f"• Стиль TG: {get_setting('tg_style')}\n"
-            f"• Стиль WA: {get_setting('wa_style')}\n"
-            f"• Green-API WA: {'OK' if wa_is_configured() else 'нет ключа'}\n"
-            f"• Автоответ WA: ВЫКЛЮЧЕН"
-        )
-        tg_send_text(chat_id, status_txt, reply_markup=main_keyboard())
-        return jsonify({"ok": True})
+        if user_text == "🧠 Память":
+            facts = get_all_knowledge()
+            lines = [f"• #{f[0]}: {f[1]}" for f in facts[:30]]
+            tg_send_text(chat_id, "🧠 Память и правила:\n" + ("\n".join(lines) if lines else "Пока пусто."), reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    raw_reply = ask_ai(user_text, image_b64=photo_b64)
-    auto_learn_from_telegram(user_text)
-    wants_voice = bool(re.search(r"\b(голосовым|голосом|озвучь|запиши голосовое|скажи голосом)\b", user_text.lower()))
-    if wants_voice and "[VOICE:" not in raw_reply:
-        raw_reply = f"{raw_reply}\n[VOICE: {raw_reply[:1500]}]"
-    clean_reply = process_generated_tags(raw_reply, chat_id)
+        if user_text == "⚙️ Настройки и Статус":
+            status_txt = (
+                f"⚙️ Николь:\n"
+                f"• Модель: {OPENAI_MODEL}\n"
+                f"• Стиль TG: {get_setting('tg_style')}\n"
+                f"• Стиль WA: {get_setting('wa_style')}\n"
+                f"• Green-API WA: {'OK' if wa_is_configured() else 'нет ключа'}\n"
+                f"• Автоответ WA: ВЫКЛЮЧЕН"
+            )
+            tg_send_text(chat_id, status_txt, reply_markup=main_keyboard())
+            return jsonify({"ok": True})
 
-    if clean_reply:
-        log_message("telegram", chat_id, "Николь", "out", clean_reply)
-        tg_send_text(chat_id, clean_reply, reply_markup=main_keyboard())
+        raw_reply = ask_ai(user_text, image_b64=photo_b64)
+        auto_learn_from_telegram(user_text)
+        wants_voice = bool(re.search(r"\b(голосовым|голосом|озвучь|запиши голосовое|скажи голосом)\b", user_text.lower()))
+        if wants_voice and "[VOICE:" not in raw_reply:
+            raw_reply = f"{raw_reply}\n[VOICE: {raw_reply[:1500]}]"
+        clean_reply = process_generated_tags(raw_reply, chat_id)
+
+        if clean_reply:
+            log_message("telegram", chat_id, "Николь", "out", clean_reply)
+            tg_send_text(chat_id, clean_reply, reply_markup=main_keyboard())
+    except Exception as e:
+        print(f"[TG webhook error] {e}")
+        if chat_id:
+            tg_send_text(chat_id, f"⚠️ Произошла ошибка при обработке запроса: {e}", reply_markup=main_keyboard())
 
     return jsonify({"ok": True})
 
