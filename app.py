@@ -92,7 +92,6 @@ def maybe_backup_database(force=False):
         finally:
             target.close()
             source.close()
-        # Храним последние 30 копий, чтобы резервные файлы не росли бесконечно.
         copies = sorted((os.path.join(DB_BACKUP_DIR, name) for name in os.listdir(DB_BACKUP_DIR)
                          if name.endswith(".sqlite3")), key=os.path.getmtime, reverse=True)
         for old in copies[30:]:
@@ -125,7 +124,6 @@ def restore_database_from_bytes(raw_bytes):
                 return False, "Файл не прошёл проверку или это не резервная копия Николь."
         finally:
             check.close()
-        # Сохраняем текущую базу отдельно перед заменой.
         maybe_backup_database(force=True)
         for suffix in ("-wal", "-shm"):
             sidecar = DB_PATH + suffix
@@ -260,12 +258,21 @@ def log_owner_command(chat_id, command_text):
 
 def get_recent_messages(platform, chat_id, limit=MAX_HISTORY):
     """История строго одного диалога. Никакого смешивания Telegram и WhatsApp."""
+    cid = normalize_wa_chat_id(chat_id) if platform == "whatsapp" else str(chat_id)
     with db() as conn:
-        rows = conn.execute("""
-            SELECT platform,chat_id,sender_name,direction,text,created_at
-            FROM messages WHERE platform=? AND chat_id=?
-            ORDER BY id DESC LIMIT ?
-        """, (platform, str(chat_id), limit)).fetchall()
+        if platform == "whatsapp" and cid:
+            phone = cid.split("@")[0]
+            rows = conn.execute("""
+                SELECT platform,chat_id,sender_name,direction,text,created_at
+                FROM messages WHERE platform='whatsapp' AND (chat_id=? OR chat_id LIKE ?)
+                ORDER BY id DESC LIMIT ?
+            """, (cid, f"{phone}@%", limit)).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT platform,chat_id,sender_name,direction,text,created_at
+                FROM messages WHERE platform=? AND chat_id=?
+                ORDER BY id DESC LIMIT ?
+            """, (platform, str(chat_id), limit)).fetchall()
     return list(reversed(rows))
 
 
@@ -319,8 +326,21 @@ def normalize_wa_chat_id(value):
         return value
     if value.endswith("@c.us"):
         value = value[:-5]
+    elif value.endswith("@lid"):
+        return value
     phone = normalize_phone(value)
     return f"{phone}@c.us" if phone else ""
+
+
+def is_wa_chat_delegated(chat_id):
+    cid = normalize_wa_chat_id(chat_id)
+    if not cid:
+        return False
+    delegated = set(get_wa_delegated_chats())
+    if cid in delegated:
+        return True
+    phone = cid.split("@")[0]
+    return any(x.split("@")[0] == phone for x in delegated if phone)
 
 
 def get_wa_delegated_chats():
@@ -370,6 +390,9 @@ def create_wa_task(chat_id, contact_name, goal, rules=""):
     if not cid or cid.endswith("@g.us") or not goal or not wa_is_configured():
         return 0
     set_wa_chat_delegated(cid, True)
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
+    upsert_contact(contact_name or phone or cid, phone=phone, chat_id=cid,
+                   role_note="поручение WhatsApp", source="wa_task")
     with db() as conn:
         cur = conn.execute("""INSERT INTO wa_tasks(chat_id,contact_name,goal,rules,status,created_at,updated_at)
                               VALUES(?,?,?,?, 'active',?,?)""",
@@ -378,9 +401,16 @@ def create_wa_task(chat_id, contact_name, goal, rules=""):
 
 
 def get_active_wa_task(chat_id):
+    cid = normalize_wa_chat_id(chat_id)
+    if not cid:
+        return None
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
     with db() as conn:
         row = conn.execute("SELECT * FROM wa_tasks WHERE chat_id=? AND status='active' ORDER BY id DESC LIMIT 1",
-                           (normalize_wa_chat_id(chat_id),)).fetchone()
+                           (cid,)).fetchone()
+        if not row and phone:
+            row = conn.execute("SELECT * FROM wa_tasks WHERE chat_id LIKE ? AND status='active' ORDER BY id DESC LIMIT 1",
+                               (f"{phone}@%",)).fetchone()
     return row
 
 
@@ -402,16 +432,26 @@ def active_wa_tasks():
 
 
 def cancel_wa_task(chat_id):
+    cid = normalize_wa_chat_id(chat_id)
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
     with db() as conn:
         cur = conn.execute("UPDATE wa_tasks SET status='cancelled',updated_at=? WHERE chat_id=? AND status='active'",
-                           (now_iso(), normalize_wa_chat_id(chat_id)))
+                           (now_iso(), cid))
+        if cur.rowcount == 0 and phone:
+            cur = conn.execute("UPDATE wa_tasks SET status='cancelled',updated_at=? WHERE chat_id LIKE ? AND status='active'",
+                               (now_iso(), f"{phone}@%"))
         return cur.rowcount
 
 
 def add_wa_task_guidance(chat_id, instruction):
+    cid = normalize_wa_chat_id(chat_id)
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
     with db() as conn:
         task = conn.execute("SELECT * FROM wa_tasks WHERE chat_id=? AND status IN ('active','waiting_owner') ORDER BY id DESC LIMIT 1",
-                            (normalize_wa_chat_id(chat_id),)).fetchone()
+                            (cid,)).fetchone()
+        if not task and phone:
+            task = conn.execute("SELECT * FROM wa_tasks WHERE chat_id LIKE ? AND status IN ('active','waiting_owner') ORDER BY id DESC LIMIT 1",
+                                (f"{phone}@%",)).fetchone()
     if not task:
         return False
     updated_rules = (task["rules"] or "").strip()
@@ -423,7 +463,7 @@ def add_wa_task_guidance(chat_id, instruction):
 
 
 def generate_wa_guidance_message(chat_id, contact_name, instruction):
-    history = get_recent_messages("whatsapp", chat_id, 16)
+    history = get_recent_messages("whatsapp", chat_id, MAX_HISTORY)
     conversation = "\n".join(
         ("Николь: " if row["direction"] == "out" else f"{contact_name}: ") + row["text"]
         for row in history
@@ -457,12 +497,14 @@ def upsert_contact(name, phone="", chat_id="", tg_username="", tg_user_id="",
     tg_username = (tg_username or "").strip().lstrip("@")
     tg_user_id = str(tg_user_id or "").strip()
     role_note = (role_note or "").strip()
-    if not any((name, phone, tg_user_id)):
+    if not any((name, phone, tg_user_id, chat_id)):
         return
     with db() as conn:
         row = None
         if phone:
             row = conn.execute("SELECT * FROM contacts WHERE phone=? LIMIT 1", (phone,)).fetchone()
+        if not row and chat_id:
+            row = conn.execute("SELECT * FROM contacts WHERE chat_id=? LIMIT 1", (chat_id,)).fetchone()
         if not row and tg_user_id:
             row = conn.execute("SELECT * FROM contacts WHERE tg_user_id=? LIMIT 1", (tg_user_id,)).fetchone()
         if row:
@@ -476,7 +518,7 @@ def upsert_contact(name, phone="", chat_id="", tg_username="", tg_user_id="",
             conn.execute("""
                 INSERT INTO contacts(name,phone,chat_id,tg_username,tg_user_id,role_note,source,updated_at)
                 VALUES(?,?,?,?,?,?,?,?)
-            """, (name or phone or tg_user_id, phone, chat_id, tg_username, tg_user_id,
+            """, (name or phone or tg_user_id or chat_id, phone, chat_id, tg_username, tg_user_id,
                   role_note, source, now_iso()))
 
 
@@ -1059,7 +1101,7 @@ def process_tags(raw, tg_chat_id, force_voice=False):
             elif tag == "SEND_WA":
                 cid, message = obj.get("chat_id") or obj.get("phone"), obj.get("text")
                 normalized = normalize_wa_chat_id(cid or "")
-                if normalized in get_wa_delegated_chats() and message:
+                if is_wa_chat_delegated(normalized) and message:
                     ok, error = wa_send_message(normalized, message)
                     if not ok:
                         tg_send_text(tg_chat_id, f"Не удалось отправить: {error}")
@@ -1309,7 +1351,7 @@ def summarize_wa(contact, body):
 
 def ask_wa_delegated_reply(chat_id, label, body, image_b64="", image_mime="image/jpeg"):
     task = get_active_wa_task(chat_id)
-    history = get_recent_messages("whatsapp", chat_id, 16)
+    history = get_recent_messages("whatsapp", chat_id, MAX_HISTORY)
     if history and history[-1]["direction"] == "in" and history[-1]["text"] == body:
         history = history[:-1]
     context = [{"role": "assistant" if r["direction"] == "out" else "user",
@@ -1321,7 +1363,7 @@ def ask_wa_delegated_reply(chat_id, label, body, image_b64="", image_mime="image
     data, error = openai_request({
         "model": OPENAI_MODEL,
         "instructions": build_system_instruction("whatsapp") +
-                        "\nТы отвечаешь в личном WhatsApp-чате, который владелец явно разрешил для поручения. "
+                        "\nТы отвечаешь в личном WhatsApp-чате на тех же умных, внимательных и живых условиях, что и в Telegram, опираясь на память, факты и контекст владельца. "
                         "Не отправляй сообщения в другие чаты. Не создавай SEND_WA. "
                         + (f"\nАКТИВНОЕ ПОРУЧЕНИЕ №{task['id']}: цель: {task['goal']}. Ограничения: {task['rules'] or 'Действуй разумно, не обещай деньги/юридические обязательства/необратимые действия.'}. "
                            "Веди естественный диалог, учитывай всю историю, задавай уточнения, добивайся цели. Не выдумывай факты от имени владельца. Если достигла цели или стало ясно, что она недостижима, добавь в конец [TASK_RESULT: краткий итог]. Если для продолжения нужно решение владельца, добавь [TASK_NEEDS_OWNER: конкретный вопрос]."
@@ -1465,16 +1507,21 @@ def whatsapp_webhook():
     cid = normalize_wa_chat_id(chat_id)
     if not cid:
         return jsonify({"status": "invalid_chat"})
-    phone = cid.split("@")[0]
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
     info = wa_get_contact_info(cid)
-    label = (info.get("name") or info.get("contactName") or info.get("pushName") or label or phone).strip()
-    upsert_contact(label, phone, chat_id=cid, source="whatsapp")
-    log_message("whatsapp", cid, label, "in", body)
+    existing = find_contact(cid)
+    best_name = (existing["name"] if existing and existing["name"] and not existing["name"].isdigit()
+                 else (info.get("name") or info.get("contactName") or info.get("pushName") or label or phone)).strip()
+    upsert_contact(best_name, phone, chat_id=cid, source="whatsapp")
+    log_message("whatsapp", cid, best_name, "in", body)
 
     active_task = get_active_wa_task(cid)
-    if cid in get_wa_delegated_chats() and (active_task or get_setting("legacy_wa_autoreply", "0") == "1"):
+    if TELEGRAM_ALLOWED_USER_ID:
+        tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"📥 {best_name} пишет в WhatsApp:\n{body[:1200]}")
+
+    if is_wa_chat_delegated(cid) and (active_task or get_setting("legacy_wa_autoreply", "0") == "1"):
         with typing_heartbeat("telegram", TELEGRAM_ALLOWED_USER_ID), typing_heartbeat("whatsapp", cid):
-            answer, image, document = ask_wa_delegated_reply(cid, label, body, image_b64, image_mime)
+            answer, image, document = ask_wa_delegated_reply(cid, best_name, body, image_b64, image_mime)
             task_result = ""
             task_owner_question = ""
             if answer:
@@ -1485,11 +1532,11 @@ def whatsapp_webhook():
                     if ok:
                         if TELEGRAM_ALLOWED_USER_ID:
                             tg_send_text(TELEGRAM_ALLOWED_USER_ID,
-                                         f"📤 Николь отправила {label} в WhatsApp:\n{answer}")
+                                         f"📤 Николь ответила {best_name} в WhatsApp:\n{answer}")
                     else:
                         print("[WA delegated send]", send_error)
                         if TELEGRAM_ALLOWED_USER_ID:
-                            tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❌ Не удалось отправить сообщение {label}: {send_error}")
+                            tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❌ Не удалось отправить сообщение {best_name}: {send_error}")
             if image:
                 wa_send_file(cid, image, "image.png", "Готово.")
             if document:
@@ -1498,19 +1545,17 @@ def whatsapp_webhook():
             if TELEGRAM_ALLOWED_USER_ID:
                 if task_result and active_task:
                     finish_wa_task(active_task["id"], str(task_result))
-                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"✅ Поручение №{active_task['id']} завершено.\nКонтакт: {label}\nИтог: {task_result}")
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"✅ Поручение №{active_task['id']} завершено.\nКонтакт: {best_name}\nИтог: {task_result}")
                 elif task_owner_question:
                     if active_task:
                         pause_wa_task(active_task["id"])
-                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❓ Николь нужна твоя помощь в диалоге с {label}:\n{task_owner_question}\nОтветь мне в Telegram, я продолжу после твоего указания.")
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❓ Николь нужна твоя помощь в диалоге с {best_name}:\n{task_owner_question}\nОтветь мне в Telegram, я продолжу после твоего указания.")
                 elif active_task:
-                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"📥 {label} написал(а) в WhatsApp:\n{body[:1200]}\n\n🤝 Поручение №{active_task['id']} продолжается.")
-                else:
-                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"🤝 Николь ответила в разрешённом чате WhatsApp ({label}).")
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"🤝 Поручение №{active_task['id']} с {best_name} продолжается.")
         return jsonify({"status": "delegated"})
 
     if TELEGRAM_ALLOWED_USER_ID:
-        tg_send_text(TELEGRAM_ALLOWED_USER_ID, summarize_wa(label, body))
+        tg_send_text(TELEGRAM_ALLOWED_USER_ID, summarize_wa(best_name, body))
     return jsonify({"status": "logged"})
 
 
