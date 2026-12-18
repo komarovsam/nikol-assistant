@@ -27,6 +27,10 @@ ALLOWED_TG_ID = (
     or ""
 ).strip()
 
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o").strip()
+OPENAI_TRANSCRIBE_MODEL = os.environ.get("OPENAI_TRANSCRIBE_MODEL", "whisper-1").strip()
+
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip()
 IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip()
@@ -381,7 +385,28 @@ def tg_download_voice(token, file_id):
 
 
 def transcribe_voice_bytes(audio_bytes, mime_type="audio/ogg"):
-    if not client or not audio_bytes:
+    if not audio_bytes:
+        return ""
+    if OPENAI_API_KEY:
+        try:
+            ext = "ogg" if "ogg" in (mime_type or "") else "mp3"
+            r = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                files={"file": (f"voice.{ext}", audio_bytes, mime_type or "audio/ogg")},
+                data={"model": OPENAI_TRANSCRIBE_MODEL, "language": "ru"},
+                timeout=30,
+            )
+            if r.ok:
+                txt = (r.json().get("text") or "").strip()
+                if txt:
+                    return txt
+            else:
+                print(f"[OpenAI Whisper error {r.status_code}] {r.text[:200]}")
+        except Exception as e:
+            print(f"[OpenAI Whisper error] {e}")
+
+    if not client:
         return ""
     models_to_try = []
     for m in ["gemini-2.5-flash", TEXT_MODEL]:
@@ -418,6 +443,11 @@ def wa_send_message(target_chat_id, text):
     chat_id = str(target_chat_id or "").strip()
     if not chat_id:
         return False, "не указан получатель"
+
+    # Жёсткий запрет на отправку сообщений в группы WhatsApp
+    if "@g.us" in chat_id:
+        return False, "отправка в группы WhatsApp строго запрещена"
+
     if "@" not in chat_id:
         digits = re.sub(r"\D", "", chat_id)
         if not digits:
@@ -559,7 +589,13 @@ def build_system_instruction():
     contacts_text = build_contacts_and_roles_context()
 
     return f"""Ты — {assistant_name}, персональный ИИ-ассистент и помощница пользователя по имени {user_name}.
-Твоя задача: помогать {user_name} в Telegram (отвечать на вопросы, вести память и правила, вести учёт финансов, искать информацию, генерировать картинки, управлять отправкой сообщений в WhatsApp по его командам).
+Твоя задача: помогать {user_name} в Telegram (отвечать на вопросы, вести память и правила, вести учёт финансов, искать информацию, генерировать картинки, докладывать о входящих личных сообщениях WhatsApp и отправлять сообщения в личные чаты WhatsApp ТОЛЬКО по прямому разрешению/команде {user_name} из Telegram).
+
+ЖЁСТКИЕ ПРАВИЛА БЕЗОПАСНОСТИ ДЛЯ WHATSAPP:
+1. НИКОГДА не отвечай на входящие сообщения в WhatsApp сама и по собственной инициативе.
+2. СТРОГО ЗАПРЕЩЕНО отправлять любые сообщения в группы WhatsApp (@g.us) — ни по команде, ни автоматически.
+3. Отправка в WhatsApp разрешена ТОЛЬКО в личные чаты (@c.us / номер телефона) и ТОЛЬКО когда {user_name} в текущем сообщении в Telegram явно дал разрешение и указал адресата и текст (или подтвердил отправку).
+4. Если получатель или текст не ясны — сначала уточни у {user_name} в Telegram, не добавляй тег отправки.
 
 Стиль общения в WhatsApp при отправке по команде: {wa_style}.
 Память, правила и инструкции {user_name}:
@@ -569,14 +605,14 @@ def build_system_instruction():
 {contacts_text}
 
 Специальные теги, которые можно добавлять в самом конце ответа (система обработает их автоматически):
-1. Отправка сообщения в WhatsApp по команде {user_name}:
+1. Отправка личного сообщения в WhatsApp ТОЛЬКО по прямому разрешению {user_name}:
    [SEND_WA: {{"chat_id": "77001234567@c.us", "text": "текст сообщения"}}]
-   Используй этот тег только когда {user_name} явно просит написать/отправить сообщение в WhatsApp и известен получатель и текст.
+   Никогда не используй этот тег для групп (@g.us) и без явного разрешения {user_name}.
 2. Генерация картинки:
    [GEN_IMAGE: подробное описание картинки на русском или английском]
 3. Запись расхода или дохода:
    [FINANCE: {{"kind": "expense", "amount": 5000, "currency": "KZT", "category": "продукты", "note": "покупка"}}]
-4. Чтение и анализ групп WhatsApp:
+4. Чтение и анализ групп WhatsApp (только для отчёта в Telegram, без отправки в группы):
    [READ_WA_GROUPS]
 5. Сохранение контакта или роли:
    [SAVE_CONTACT: {{"name": "Имя", "phone": "77001234567", "role_note": "роль или связь"}}]
@@ -637,7 +673,7 @@ def process_generated_tags(raw_text, tg_token, tg_chat_id):
         else:
             text = f"{text}\n[Не удалось сгенерировать изображение]".strip()
 
-    # 5. Отправка сообщения в WhatsApp от имени помощницы Николь по команде из Telegram
+    # 5. Отправка личного сообщения в WhatsApp от имени помощницы Николь по команде из Telegram
     for m in re.finditer(r"\[SEND_WA:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
         try:
             obj = json.loads(m.group(1))
@@ -647,7 +683,7 @@ def process_generated_tags(raw_text, tg_token, tg_chat_id):
             if ok:
                 clean_phone = re.sub(r"\D", "", target.split("@")[0])
                 full_cid = target if "@" in target else f"{clean_phone}@c.us"
-                log_wa_event(full_cid, "Николь", clean_phone, msg_body, is_group=("@g.us" in full_cid))
+                log_wa_event(full_cid, "Николь", clean_phone, msg_body, is_group=0)
                 text = f"{text}\n✅ Николь отправила в WhatsApp ({full_cid}): «{msg_body}»".strip()
             else:
                 text = f"{text}\n❌ Не удалось отправить в WhatsApp: {status}".strip()
@@ -716,8 +752,8 @@ def handle_tg_message(msg):
     if user_text == "/start":
         welcome = (
             "Привет, Семён Викторович! На связи Николь — ваш ИИ-помощник.\n"
-            "Я вижу сообщения в WhatsApp, докладываю вам об ответах, запоминаю ваши правила и инструкции, "
-            "веду контакты и финансы, распознаю голосовые и выполняю ваши команды по отправке сообщений."
+            "Я вижу входящие сообщения в WhatsApp, докладываю вам в Telegram, не отвечаю сама "
+            "и не пишу в группы. В личные чаты WhatsApp пишу только по вашему прямому разрешению."
         )
         try:
             requests.post(
@@ -771,8 +807,10 @@ def handle_tg_message(msg):
     if user_text == "⚙️ Настройки и Статус":
         status_txt = (
             "⚙️ Статус сервиса:\n"
-            f"• Gemini: {'OK' if bool(client) else 'нет ключа'}\n"
+            f"• ChatGPT (OpenAI): {'OK (' + OPENAI_MODEL + ')' if OPENAI_API_KEY else 'нет OPENAI_API_KEY'}\n"
+            f"• Gemini (резерв): {'OK' if bool(client) else 'нет ключа'}\n"
             f"• Green-API WhatsApp: {'OK' if bool(wa_base_url()) else 'не настроен'}\n"
+            f"• Режим WA: строгий (без автоответов, группы запрещены)\n"
             f"• Стиль WA: {get_setting('wa_style', 'вежливый, деловой, живой')}\n"
             f"• Контактов в базе: {len(get_all_contacts(limit=100))}\n"
             f"• Правил в памяти: {len(get_all_knowledge())}"
@@ -807,8 +845,8 @@ def handle_tg_message(msg):
             tg_send_text(token, chat_id, f"Принято. Запомнил правило: «{fact_txt}»")
             return
 
-    if not client:
-        tg_send_text(token, chat_id, "Не настроен GEMINI_API_KEY.")
+    if not OPENAI_API_KEY and not client:
+        tg_send_text(token, chat_id, "Не настроен OPENAI_API_KEY.")
         return
 
     save_tg_msg("user", user_text)
@@ -830,18 +868,45 @@ def handle_tg_message(msg):
 Команда / сообщение пользователя:
 {user_text}"""
 
-    try:
-        resp = client.models.generate_content(
-            model=TEXT_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=build_system_instruction(),
-                temperature=0.65,
-            ),
-        )
-        raw_reply = (resp.text or "").strip()
-    except Exception as e:
-        raw_reply = f"Ошибка при обращении к модели: {e}"
+    raw_reply = ""
+    if OPENAI_API_KEY:
+        try:
+            r = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": OPENAI_MODEL,
+                    "messages": [
+                        {"role": "system", "content": build_system_instruction()},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.65,
+                },
+                timeout=45,
+            )
+            if r.ok:
+                data = r.json()
+                raw_reply = (data["choices"][0]["message"]["content"] or "").strip()
+            else:
+                raw_reply = f"Ошибка OpenAI ({r.status_code}): {r.text[:300]}"
+        except Exception as e:
+            raw_reply = f"Ошибка при обращении к ChatGPT: {e}"
+    else:
+        try:
+            resp = client.models.generate_content(
+                model=TEXT_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=build_system_instruction(),
+                    temperature=0.65,
+                ),
+            )
+            raw_reply = (resp.text or "").strip()
+        except Exception as e:
+            raw_reply = f"Ошибка при обращении к модели: {e}"
 
     final_reply = process_generated_tags(raw_reply, token, chat_id)
     if final_reply:
@@ -887,9 +952,9 @@ def handle_whatsapp_payload(payload):
     if not is_group:
         upsert_contact(sender_name, phone, chat_id)
 
-    # Автоответы в WhatsApp ОТКЛЮЧЕНЫ:
-    # Николь пишет в WhatsApp ТОЛЬКО по вашей команде из Telegram.
-    # В группы (@g.us) доклад в Telegram тоже не спамим.
+    # Автоответы в WhatsApp СТРОГО ЗАПРЕЩЕНЫ:
+    # Николь пишет в WhatsApp ТОЛЬКО в личные чаты по вашему прямому разрешению из Telegram.
+    # В группы (@g.us) ничего не отправляем и доклад в Telegram не шлём.
     if is_group:
         return
 
@@ -900,9 +965,9 @@ def handle_whatsapp_payload(payload):
         tg_send_text(
             token,
             allowed_id,
-            f"📩 Входящее WhatsApp | {sender_name} ({phone})\n"
+            f"📩 Личное сообщение WhatsApp | {sender_name} ({phone})\n"
             f"Сообщение: «{text}»\n\n"
-            f"Я не отвечала сама. Если нужно ответить — напишите здесь, что именно отправить.",
+            f"Я не отвечала сама. Если нужно ответить — напишите здесь, кому и что отправить.",
         )
 
 
