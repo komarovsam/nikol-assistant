@@ -882,65 +882,27 @@ def handle_whatsapp_payload(payload):
     if sender_name == "Николь":
         return
 
+    # Сохраняем входящее сообщение и контакт в базу
     log_wa_event(chat_id, sender_name, phone, text, is_group=is_group)
     if not is_group:
         upsert_contact(sender_name, phone, chat_id)
 
+    # Автоответы в WhatsApp ОТКЛЮЧЕНЫ:
+    # Николь пишет в WhatsApp ТОЛЬКО по вашей команде из Telegram.
+    # В группы (@g.us) доклад в Telegram тоже не спамим.
+    if is_group:
+        return
+
     token = get_tg_token()
     allowed_id = get_setting("allowed_user_id", ALLOWED_TG_ID)
-    wa_style = get_setting("wa_style", "вежливый, деловой, живой")
-    facts = get_all_knowledge()
-    facts_block = "\n".join(f"- {f[1]}" for f in facts) if facts else "- Специальных правил пока нет"
-    chat_hist = get_chat_wa_history(chat_id, limit=6)
-    chat_hist_block = (
-        "\n".join(f"{h[0]}: {h[1]}" for h in chat_hist)
-        if chat_hist
-        else "История чата пуста"
-    )
-
-    ack_text = (
-        "Здравствуйте! Это Николь, помощница Семёна Викторовича. "
-        "Я уже передала ваше сообщение и уточню детали у него — скоро вернусь с ответом."
-    )
-    if client:
-        ack_prompt = (
-            f"Напиши короткий, живой и вежливый ответ в WhatsApp от имени Николь — "
-            f"помощницы Семёна Викторовича. Контакт «{sender_name}» написал: «{text}».\n"
-            f"Стиль общения: {wa_style}.\n"
-            f"Учтённые правила и память (включая правила для конкретных людей/тем):\n{facts_block}\n"
-            f"Недавняя история чата:\n{chat_hist_block}\n"
-            f"Задача: представиться помощницей Семёна Викторовича Николь, учесть правила и контекст диалога, "
-            f"ответить естественно и сообщить, что уточнишь детали у Семёна Викторовича и вернёшься с ответом "
-            f"(если в правилах уже чётко задано как отвечать в таком случае — следуй правилам). Без канцеляризмов (1-3 предложения)."
-        )
-        try:
-            a_resp = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=ack_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=build_system_instruction(),
-                    temperature=0.6,
-                ),
-            )
-            generated_ack = (a_resp.text or "").strip()
-            if generated_ack:
-                ack_text = generated_ack
-        except Exception as e:
-            print(f"[Nicole initial WA reply error] {e}")
-
-    ok_send, send_status = wa_send_message(chat_id, ack_text)
-    if ok_send:
-        log_wa_event(chat_id, "Николь", phone, ack_text, is_group=is_group)
 
     if token and allowed_id:
-        wa_state_line = "✅ Николь ответила в WhatsApp" if ok_send else f"⚠️ Не удалось ответить в WhatsApp ({send_status})"
         tg_send_text(
             token,
             allowed_id,
-            f"📩 Доклад WhatsApp | {sender_name} ({phone})\n"
-            f"Ответ собеседника: «{text}»\n"
-            f"{wa_state_line}\n\n"
-            f"Напишите здесь, как дальше разговаривать или что ответить — я запомню и передам.",
+            f"📩 Входящее WhatsApp | {sender_name} ({phone})\n"
+            f"Сообщение: «{text}»\n\n"
+            f"Я не отвечала сама. Если нужно ответить — напишите здесь, что именно отправить.",
         )
 
 
