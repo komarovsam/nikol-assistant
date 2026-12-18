@@ -247,6 +247,7 @@ def init_db():
             "wa_style": "вежливый, деловой, живой",
             "tg_style": "живой, естественный, без канцелярита",
             "wa_delegated_chats": "[]",
+            "wa_allow_all_chats": "1",
             "legacy_wa_autoreply": "1",
             "wa_facts_only_reports": "1",
             "tg_mirror_delegated_to_tg": "0",
@@ -410,10 +411,17 @@ def normalize_phone(value):
     return digits
 
 
+def is_all_chats_target(target):
+    t = (target or "").strip().lower()
+    return t in {"all", "*", "всем", "все", "всех", "всем подряд", "любым", "любые", "everyone"}
+
+
 def canonical_wa_chat_id(raw_chat_id):
     """Единая нормализация WhatsApp chatId (включая 8->7 для KZ/RU и сохранение @lid)."""
     s = (raw_chat_id or "").strip()
     if not s:
+        return ""
+    if is_all_chats_target(s):
         return ""
     if "@lid" in s.lower():
         return s.lower()
@@ -429,7 +437,7 @@ def canonical_wa_chat_id(raw_chat_id):
 
 def normalize_wa_chat_id(value):
     value = (value or "").strip()
-    if not value:
+    if not value or is_all_chats_target(value):
         return ""
     if value.endswith("@g.us"):
         return value
@@ -485,6 +493,9 @@ def resolve_wa_chat_aliases(chat_id):
 
 
 def is_wa_chat_delegated(chat_id):
+    if get_setting("wa_allow_all_chats", "1") == "1":
+        cid = normalize_wa_chat_id(chat_id)
+        return bool(cid and not cid.endswith("@g.us"))
     cid = normalize_wa_chat_id(chat_id)
     if not cid:
         return False
@@ -516,7 +527,12 @@ def set_wa_chat_delegated(chat_id, enabled=True):
 
 
 def set_wa_chat_delegated_full(chat_id, enabled=True, contact_name=""):
-    """Включает/выключает полный автономный режим WA для чата (без дублей в TG)."""
+    """Включает/выключает полный автономный режим WA для чата (или всех чатов при target='all')."""
+    if is_all_chats_target(chat_id):
+        set_setting("wa_allow_all_chats", "1" if enabled else "0")
+        set_setting("wa_mirror_delegated_to_tg", "0")
+        set_setting("legacy_wa_autoreply", "1")
+        return "все личные чаты WhatsApp"
     canon = canonical_wa_chat_id(chat_id)
     if not canon:
         return ""
@@ -540,6 +556,8 @@ def resolve_contact_chat(target):
     target = (target or "").strip()
     if not target:
         return "", "Не указан собеседник."
+    if is_all_chats_target(target):
+        return "all", ""
     direct = normalize_wa_chat_id(target)
     if direct:
         return direct, ""
@@ -1133,15 +1151,23 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
 
 
 def detect_wa_delegation_intent(owner_text):
-    """Распознаёт естественные фразы вроде 'разрешаю общаться/отвечать' без слова 'поручаю'."""
+    """Распознаёт естественные фразы вроде 'разрешаю общаться/отвечать всем' без слова 'поручаю'."""
     txt = (owner_text or "").strip()
-    if not txt or not OPENAI_API_KEY:
+    if not txt:
+        return None
+    low = txt.lower()
+    if any(k in low for k in ("всем", "всех", "всем подряд", "любым", "любые")):
+        if any(k in low for k in ("запрет", "не отвечай", "отключи", "закрой доступ")):
+            return {"action": "revoke", "target": "all", "full_access": True}
+        if any(k in low for k in ("разреш", "можно", "пусть отвеча", "дай прав", "включи", "отвечай")):
+            return {"action": "allow", "target": "all", "full_access": True}
+    if not OPENAI_API_KEY:
         return None
     prompt = (
         "Определи, даёт или снимает ли владелец разрешение ассистенту Николь автономно общаться "
-        "в WhatsApp с контактом (любые формулировки: 'разрешаю', 'пусть отвечает', 'дай полные права', "
+        "в WhatsApp с контактом или со всеми (любые формулировки: 'разрешаю', 'пусть отвечает', 'дай полные права', "
         "'запрети', 'не отвечай'). Верни ТОЛЬКО JSON: "
-        '{"action":"allow|revoke|none","target":"имя или телефон","full_access":true}'
+        '{"action":"allow|revoke|none","target":"all или имя/телефон","full_access":true}'
     )
     try:
         resp = openai_chat_with_fallback(
@@ -1168,7 +1194,8 @@ def build_system_instruction(platform="telegram"):
     user = get_setting("user_name", "Семён Викторович")
     style = get_setting("tg_style" if platform == "telegram" else "wa_style", "живой и деловой")
     facts = knowledge_context(60)
-    delegated = ", ".join(get_wa_delegated_chats()) or "нет"
+    allow_all = get_setting("wa_allow_all_chats", "1") == "1"
+    delegated = "все личные чаты" if allow_all else (", ".join(get_wa_delegated_chats()) or "нет")
     tasks = active_tasks_context()
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
@@ -1188,8 +1215,8 @@ def build_system_instruction(platform="telegram"):
             "узнать информацию, уточнить детали или вести диалог с контактом. "
             "Для запуска нового поручения используй тег: "
             '[WA_TASK: {"target":"имя или номер","goal":"цель","rules":"ограничения","opening_message":"опционально"}]',
-            "Для включения/снятия полного автономного режима в WhatsApp (на любое «разрешаю общаться/отвечать»): "
-            '[WA_DELEGATE: {"target":"имя или номер","enable":true}]',
+            "Для включения/снятия полного автономного режима в WhatsApp (на любое «разрешаю общаться/отвечать всем»): "
+            '[WA_DELEGATE: {"target":"all или имя/номер","enable":true}]',
             "Для дополнительного указания по активному поручению: "
             '[WA_GUIDE: {"target":"имя или номер","instruction":"что уточнить или изменить"}]',
             "Для остановки поручения: "
@@ -1469,6 +1496,12 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             obj = parse_json_tag(payload) or {}
             target = str(obj.get("target") or obj.get("to") or obj.get("phone") or "").strip()
             enable = bool(obj.get("enable", True))
+            if is_all_chats_target(target):
+                canon = set_wa_chat_delegated_full("all", enabled=enable)
+                notes.append(
+                    f"{'✅ Полный режим WA включён' if enable else '🛑 Делегирование WA снято'} для {canon} (без дублей в TG)."
+                )
+                continue
             cid, err = resolve_contact_chat(target)
             raw_cid = cid or canonical_wa_chat_id(target)
             if raw_cid:
@@ -1699,15 +1732,15 @@ def handle_command(chat_id, text):
         with db() as conn:
             active_tasks_count = conn.execute("SELECT COUNT(*) FROM wa_tasks WHERE status='active'").fetchone()[0]
         last_sync = get_setting("wa_last_weekly_sync", "") or "ещё не выполнялась"
+        allow_all = get_setting("wa_allow_all_chats", "1") == "1"
         tg_send_text(chat_id,
                      f"⚙️ Статус Николь\n"
                      f"Модель: {OPENAI_MODEL} (WA: {OPENAI_WA_MODEL})\n"
                      f"WhatsApp (Green-API): {'подключён' if wa_is_configured() else 'не настроен'}\n"
                      f"Активных поручений: {active_tasks_count}\n"
-                     f"Разрешённых WA-чатов: {len(get_wa_delegated_chats())}\n"
+                     f"Режим WA: {'все личные чаты' if allow_all else f'{len(get_wa_delegated_chats())} разрешённых'}\n"
                      f"Автоответ в делегированных WA: {'вкл' if get_setting('legacy_wa_autoreply','1')=='1' else 'выкл'}\n"
                      f"Дублирование делегированных WA в TG: {'вкл' if get_setting('wa_mirror_delegated_to_tg','0')=='1' else 'выкл'}\n"
-                     f"Оповещение о всех входящих WA: {'вкл' if get_setting('wa_notify_all_incoming','0')=='1' else 'выкл'}\n"
                      f"Режим отчётов (только факты): {'вкл' if get_setting('wa_facts_only_reports','1')=='1' else 'выкл'}\n"
                      f"Последняя синхронизация WA: {last_sync}\n"
                      f"Стиль TG: {get_setting('tg_style')}\n"
@@ -1757,6 +1790,14 @@ def _handle_owner_delegation_intent(chat_id, text):
         return False
     target = str(intent["target"]).strip()
     enable = intent.get("action") == "allow"
+    if is_all_chats_target(target):
+        canon = set_wa_chat_delegated_full("all", enabled=enable)
+        tg_send_text(
+            chat_id,
+            f"{'✅ Разрешение выдано (полный режим, веб-поиск, без дублей в TG)' if enable else '🛑 Доступ закрыт'}: {canon}",
+            keyboard=True,
+        )
+        return True
     cid, _ = resolve_contact_chat(target)
     raw_cid = cid or canonical_wa_chat_id(target)
     if not raw_cid:
@@ -1840,7 +1881,6 @@ def process_telegram_update(update):
     log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
     if text:
         log_owner_command(chat_id, text)
-        # Мягкое обучение в Telegram без правки кода на Render
         m_learn = re.match(r"^(?:обучаю|правило|запомни как правило|запомни что)\s*[:\-]?\s*(.+)$", text.strip(), re.I | re.S)
         if m_learn:
             fact = m_learn.group(1).strip()
@@ -1999,7 +2039,6 @@ def _process_whatsapp_payload(payload):
     active_task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
     delegated = any(is_wa_chat_delegated(x) for x in aliases)
     legacy_autoreply = get_setting("legacy_wa_autoreply", "1") == "1"
-    notify_all = get_setting("wa_notify_all_incoming", "0") == "1"
     mirror_to_tg = get_setting("wa_mirror_delegated_to_tg", "0") == "1"
     print(f"[WA webhook] event={event_type} cid={cid} first={is_first_time} delegated={delegated} active_task={active_task['id'] if active_task else None} legacy={legacy_autoreply}")
 
@@ -2033,11 +2072,8 @@ def _process_whatsapp_payload(payload):
                 question = need_owner_match.group(1).strip()
                 notify_owner(f"🙋 {label} в WhatsApp задал вопрос:\n{question}")
     else:
-        if notify_all or is_first_time:
-            prefix = "🆕 Первое сообщение в WhatsApp" if is_first_time else "📥 Сообщение в WhatsApp"
-            notify_owner(
-                f"{prefix} от {label} ({cid}):\n{logged_text}"
-            )
+        if is_first_time:
+            notify_owner(f"🆕 Первое сообщение в WhatsApp от {label} ({cid}):\n{logged_text}")
         else:
             summary = summarize_wa(cid, label, logged_text)
             if summary:
