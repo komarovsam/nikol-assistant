@@ -152,6 +152,8 @@ def get_all_knowledge():
 
 def upsert_contact(name, phone, chat_id="", role_note="", tg_user_id="", tg_username="", source="wa"):
     clean_phone = re.sub(r"\D", "", str(phone or ""))
+    if len(clean_phone) == 11 and clean_phone.startswith("8"):
+        clean_phone = "7" + clean_phone[1:]
     clean_chat_id = str(chat_id or "").strip()
     clean_tg_id = str(tg_user_id or "").strip()
     clean_tg_user = re.sub(r"^@", "", str(tg_username or "").strip())
@@ -166,16 +168,17 @@ def upsert_contact(name, phone, chat_id="", role_note="", tg_user_id="", tg_user
 
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+    alt_phone = ("8" + clean_phone[1:]) if (len(clean_phone) == 11 and clean_phone.startswith("7")) else clean_phone
     cur.execute(
         """
         SELECT id, name, phone, chat_id, tg_user_id, tg_username, source, role_note
         FROM contacts
-        WHERE (phone != '' AND phone = ?)
+        WHERE (phone != '' AND (phone = ? OR phone = ?))
            OR (chat_id != '' AND chat_id = ?)
            OR (tg_user_id != '' AND tg_user_id = ?)
            OR (tg_username != '' AND LOWER(tg_username) = LOWER(?))
         """,
-        (clean_phone, clean_chat_id, clean_tg_id, clean_tg_user),
+        (clean_phone, alt_phone, clean_chat_id, clean_tg_id, clean_tg_user),
     )
     existing = cur.fetchone()
 
@@ -511,13 +514,19 @@ def sync_wa_contacts(limit=200):
 def openai_transcribe_audio(audio_bytes, filename="voice.ogg"):
     if not OPENAI_API_KEY:
         return ""
+    mime = "audio/ogg"
+    if filename.lower().endswith(".mp3"):
+        mime = "audio/mpeg"
+    elif filename.lower().endswith((".m4a", ".mp4")):
+        mime = "audio/mp4"
     try:
-        files = {"file": (filename, audio_bytes, "audio/ogg")}
+        files = {"file": (filename, audio_bytes, mime)}
         data = {"model": "whisper-1"}
         headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
         r = requests.post("https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, data=data, timeout=90)
         if r.status_code == 200:
             return (r.json().get("text") or "").strip()
+        print(f"[Whisper status] {r.status_code}: {r.text}")
     except Exception as e:
         print(f"[Whisper error] {e}")
     return ""
@@ -527,35 +536,30 @@ def openai_generate_image(prompt):
     if not OPENAI_API_KEY:
         return None
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
-    payload = {"model": OPENAI_IMAGE_MODEL, "prompt": prompt, "size": "1024x1024"}
-    try:
-        r = requests.post("https://api.openai.com/v1/images/generations", headers=headers, json=payload, timeout=120)
-        if r.status_code == 200:
-            data = r.json().get("data") or []
-            if data and data[0].get("b64_json"):
-                return base64.b64decode(data[0]["b64_json"])
-    except Exception as e:
-        print(f"[OpenAI image error] {e}")
+    models_to_try = [OPENAI_IMAGE_MODEL]
+    if OPENAI_IMAGE_MODEL != "dall-e-3":
+        models_to_try.append("dall-e-3")
+
+    for model_name in models_to_try:
+        payload = {"model": model_name, "prompt": prompt, "size": "1024x1024"}
+        if model_name == "gpt-image-1":
+            payload["response_format"] = "b64_json"
+        try:
+            r = requests.post("https://api.openai.com/v1/images/generations", headers=headers, json=payload, timeout=120)
+            if r.status_code == 200:
+                data = r.json().get("data") or []
+                if data:
+                    if data[0].get("b64_json"):
+                        return base64.b64decode(data[0]["b64_json"])
+                    if data[0].get("url"):
+                        img_r = requests.get(data[0]["url"], timeout=60)
+                        if img_r.status_code == 200:
+                            return img_r.content
+            else:
+                print(f"[OpenAI image error {model_name}] {r.status_code}: {r.text}")
+        except Exception as e:
+            print(f"[OpenAI image exception {model_name}] {e}")
     return None
-
-
-def gemini_generate_text(prompt, image_b64=""):
-    if not GEMINI_API_KEY:
-        return ""
-    parts = [{"text": prompt}]
-    if image_b64:
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": image_b64}})
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    try:
-        r = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=90)
-        if r.status_code == 200:
-            candidates = r.json().get("candidates") or []
-            if candidates:
-                c_parts = candidates[0].get("content", {}).get("parts") or []
-                return "\n".join(p.get("text", "") for p in c_parts if p.get("text")).strip()
-    except Exception as e:
-        print(f"[Gemini fallback error] {e}")
-    return ""
 
 
 def ask_ai(user_prompt, image_b64=""):
@@ -567,34 +571,32 @@ def ask_ai(user_prompt, image_b64=""):
         + f"Текущее сообщение пользователя:\n{user_prompt}"
     )
 
-    if OPENAI_API_KEY:
-        headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
-        user_content = [{"type": "text", "text": full_prompt}]
-        if image_b64:
-            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}})
-        payload = {
-            "model": OPENAI_MODEL,
-            "messages": [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": user_content if image_b64 else full_prompt},
-            ],
-            "temperature": 0.6,
-        }
-        try:
-            r = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload, timeout=90)
-            if r.status_code == 200:
-                content = (r.json()["choices"][0]["message"].get("content") or "").strip()
-                if content:
-                    return content
-            else:
-                print(f"[OpenAI error] {r.status_code}: {r.text}")
-        except Exception as e:
-            print(f"[OpenAI exception] {e}")
+    if not OPENAI_API_KEY:
+        return "Не задан OPENAI_API_KEY в переменных окружения Render. Добавьте ключ OpenAI и перезапустите сервис."
 
-    fallback = gemini_generate_text(system_instruction + "\n\n" + full_prompt, image_b64=image_b64)
-    if fallback:
-        return fallback
-    return "Не удалось получить ответ от ChatGPT (и резервного Gemini). Проверьте ключи API в Render."
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+    user_content = [{"type": "text", "text": full_prompt}]
+    if image_b64:
+        user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}})
+    payload = {
+        "model": OPENAI_MODEL,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_content if image_b64 else full_prompt},
+        ],
+        "temperature": 0.6,
+    }
+    try:
+        r = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload, timeout=90)
+        if r.status_code == 200:
+            content = (r.json()["choices"][0]["message"].get("content") or "").strip()
+            if content:
+                return content
+        print(f"[OpenAI error] {r.status_code}: {r.text}")
+        return f"Ошибка ответа ChatGPT ({r.status_code}). Проверьте баланс OpenAI и модель {OPENAI_MODEL}."
+    except Exception as e:
+        print(f"[OpenAI exception] {e}")
+        return f"Не удалось связаться с OpenAI: {e}"
 
 
 def process_generated_tags(raw_text, tg_chat_id):
@@ -757,11 +759,12 @@ def telegram_webhook():
         media = msg.get("voice") or msg.get("audio")
         audio_bytes = tg_download_file(media.get("file_id"))
         if audio_bytes:
-            user_text = openai_transcribe_audio(audio_bytes)
-            if not user_text:
-                user_text = gemini_generate_text("Распознай голосовое сообщение") or ""
+            fname = media.get("file_name") or ("voice.ogg" if "voice" in msg else "audio.mp3")
+            user_text = openai_transcribe_audio(audio_bytes, filename=fname)
             if user_text:
                 tg_send_text(chat_id, f"🎙 Распознано: «{user_text}»")
+            else:
+                tg_send_text(chat_id, "⚠️ Не удалось распознать голосовое через Whisper (проверьте OPENAI_API_KEY и баланс).")
     elif "photo" in msg:
         photos = msg.get("photo") or []
         if photos:
@@ -831,8 +834,8 @@ def telegram_webhook():
     if user_text == "⚙️ Настройки и Статус":
         status_txt = (
             f"⚙️ Статус Николь:\n"
-            f"• OpenAI: {'OK (' + OPENAI_MODEL + ')' if OPENAI_API_KEY else 'нет ключа'}\n"
-            f"• Gemini fallback: {'OK' if GEMINI_API_KEY else 'нет ключа'}\n"
+            f"• Движок: ChatGPT / OpenAI ({OPENAI_MODEL})\n"
+            f"• Gemini: отключён\n"
             f"• Green-API WA: {'OK' if wa_is_configured() else 'нет ключа'}\n"
             f"• Автоответ в WA: ВЫКЛЮЧЕН\n"
             f"• Группы WA: ЗАПРЕЩЕНЫ"
@@ -902,6 +905,11 @@ def whatsapp_webhook():
             )
 
     return jsonify({"status": "logged_no_autoreply"})
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
