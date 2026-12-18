@@ -1,4 +1,4 @@
-import base64
+port base64
 import json
 import os
 import re
@@ -170,74 +170,74 @@ def get_all_knowledge():
     return rows
 
 
-def upsert_contact(name, phone, chat_id="", role_note="", tg_user_id="", tg_username="", source="wa"):
+def get_contact_by_phone_or_chat(phone="", chat_id=""):
     clean_phone = normalize_phone(phone)
-    clean_chat_id = normalize_wa_chat_id(chat_id)
-    clean_tg_id = str(tg_user_id or "").strip()
-    clean_tg_user = re.sub(r"^@", "", str(tg_username or "").strip())
-
-    if not clean_chat_id and clean_phone:
-        clean_chat_id = f"{clean_phone}@c.us"
-    if not clean_phone and "@c.us" in clean_chat_id:
-        clean_phone = normalize_phone(clean_chat_id.split("@")[0])
-
-    if not clean_phone and not clean_chat_id and not clean_tg_id and not clean_tg_user:
-        return False
-
+    clean_chat = normalize_wa_chat_id(chat_id)
+    if not clean_phone and "@c.us" in clean_chat:
+        clean_phone = normalize_phone(clean_chat.split("@")[0])
+    if not clean_chat and clean_phone:
+        clean_chat = f"{clean_phone}@c.us"
+    if not clean_phone and not clean_chat:
+        return None
+    alt_phone = ("8" + clean_phone[1:]) if (len(clean_phone) == 11 and clean_phone.startswith("7")) else clean_phone
+    alt_chat = f"{alt_phone}@c.us" if alt_phone else ""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    alt_phone = ("8" + clean_phone[1:]) if (len(clean_phone) == 11 and clean_phone.startswith("7")) else clean_phone
-    alt_chat_id = f"{alt_phone}@c.us" if alt_phone else ""
     cur.execute(
         """
-        SELECT id, name, phone, chat_id, tg_user_id, tg_username, source, role_note
+        SELECT name, phone, chat_id, role_note
         FROM contacts
         WHERE (phone != '' AND (phone = ? OR phone = ?))
            OR (chat_id != '' AND (chat_id = ? OR chat_id = ?))
-           OR (tg_user_id != '' AND tg_user_id = ?)
-           OR (tg_username != '' AND LOWER(tg_username) = LOWER(?))
+        LIMIT 1
         """,
-        (clean_phone, alt_phone, clean_chat_id, alt_chat_id, clean_tg_id, clean_tg_user),
+        (clean_phone, alt_phone, clean_chat, alt_chat),
     )
-    existing = cur.fetchone()
-
-    if existing:
-        new_name = (name or existing[1] or clean_phone or clean_tg_user or clean_tg_id).strip()
-        new_phone = clean_phone or normalize_phone(existing[2]) or ""
-        new_chat_id = clean_chat_id or normalize_wa_chat_id(existing[3]) or ""
-        new_tg_id = clean_tg_id or existing[4] or ""
-        new_tg_user = clean_tg_user or existing[5] or ""
-        new_source = existing[6] or source
-        if source and source not in (existing[6] or ""):
-            new_source = f"{existing[6]},{source}" if existing[6] else source
-        new_role = (role_note or existing[7] or "").strip()
-        cur.execute(
-            """
-            UPDATE contacts
-            SET name = ?, phone = ?, chat_id = ?, tg_user_id = ?, tg_username = ?, source = ?, role_note = ?
-            WHERE id = ?
-            """,
-            (new_name, new_phone, new_chat_id, new_tg_id, new_tg_user, new_source, new_role, existing[0]),
-        )
-    else:
-        cur.execute(
-            """
-            INSERT INTO contacts (name, phone, chat_id, tg_user_id, tg_username, source, role_note)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                (name or clean_phone or clean_tg_user or clean_tg_id).strip(),
-                clean_phone,
-                clean_chat_id,
-                clean_tg_id,
-                clean_tg_user,
-                source,
-                (role_note or "").strip(),
-            ),
-        )
-    conn.commit()
+    row = cur.fetchone()
     conn.close()
-    return True
+    if not row:
+        return None
+    return {"name": row[0], "phone": row[1], "chat_id": row[2], "role_note": row[3]}
+
+
+def format_contact_label(phone="", chat_id="", fallback_name=""):
+    info = get_contact_by_phone_or_chat(phone=phone, chat_id=chat_id)
+    clean_phone = normalize_phone(phone) or (normalize_phone(chat_id.split("@")[0]) if "@c.us" in str(chat_id) else "")
+    name = (info["name"] if info and info.get("name") else "") or (fallback_name or "").strip()
+    role = (info["role_note"] if info and info.get("role_note") else "").strip()
+    if name and clean_phone:
+        return f"{name} ({role}, +{clean_phone})" if role else f"{name} (+{clean_phone})"
+    if name:
+        return f"{name} ({role})" if role else name
+    return f"+{clean_phone}" if clean_phone else str(chat_id or "контакт")
+
+
+def summarize_wa_incoming(label, text_msg):
+    if not OPENAI_API_KEY:
+        return f"💬 {label}: {text_msg[:220]}"
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+    prompt = (
+        f"В WhatsApp пришло сообщение от {label}:\n«{text_msg[:2500]}»\n\n"
+        "Напиши ОЧЕНЬ кратко (1-2 предложения), кто пишет и что от Семёна Викторовича хотят. "
+        "НЕ дублируй сообщение целиком. В конце добавь короткий вопрос, нужно ли ответить."
+    )
+    payload = {
+        "model": OPENAI_MODEL,
+        "messages": [
+            {"role": "system", "content": "Ты кратко резюмируешь входящие сообщения WhatsApp на русском языке."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+    }
+    try:
+        r = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload, timeout=45)
+        if r.status_code == 200:
+            summary = (r.json()["choices"][0]["message"].get("content") or "").strip()
+            if summary:
+                return f"💬 {summary}"
+    except Exception as e:
+        print(f"[WA summary error] {e}")
+    return f"💬 {label} хочет связаться по поводу: {text_msg[:180]}"
 
 
 def get_all_contacts(limit=200):
@@ -782,7 +782,8 @@ def process_generated_tags(raw_text, tg_chat_id):
                 tg_send_text(tg_chat_id, "⛔ Отправка в группы WhatsApp заблокирована.")
                 continue
             ok, status = wa_send_message(chat_id, msg_text, allow_group=False)
-            tg_send_text(tg_chat_id, f"{'✅' if ok else '⚠️'} {status}")
+            if not ok:
+                tg_send_text(tg_chat_id, f"⚠️ {status}")
         except Exception as e:
             tg_send_text(tg_chat_id, f"⚠️ Ошибка тега SEND_WA: {e}")
     text = re.sub(r"\[SEND_WA:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
@@ -993,6 +994,20 @@ def whatsapp_webhook():
         text_msg = (msg_data.get("textMessageData") or {}).get("textMessage", "")
     elif msg_type == "extendedTextMessage":
         text_msg = (msg_data.get("extendedTextMessageData") or {}).get("text", "")
+    elif msg_type in ("voiceMessage", "audioMessage"):
+        file_data = msg_data.get("fileMessageData") or {}
+        dl_url = (file_data.get("downloadUrl") or "").strip()
+        fname = file_data.get("fileName") or ("voice.ogg" if msg_type == "voiceMessage" else "audio.mp3")
+        audio_bytes = b""
+        if dl_url:
+            try:
+                ar = requests.get(dl_url, timeout=60)
+                if ar.status_code == 200:
+                    audio_bytes = ar.content
+            except Exception as e:
+                print(f"[WA audio download error] {e}")
+        transcript, _ = openai_transcribe_audio(audio_bytes, filename=fname) if audio_bytes else ("", "")
+        text_msg = transcript if transcript else "[голосовое сообщение]"
     elif msg_type == "contactMessage":
         c_data = msg_data.get("contactMessageData") or {}
         c_name = (c_data.get("displayName") or c_data.get("name") or "Контакт").strip()
@@ -1017,21 +1032,13 @@ def whatsapp_webhook():
         upsert_contact(card_name, phone, chat_id=chat_id, role_note=card_role, source="wa")
         log_message("whatsapp", chat_id, card_name, "in", text_msg)
 
-        # Доклад в Telegram (без автоответа в WhatsApp!)
+        # Краткое резюме в Telegram без дублирования текста (автоответ выключен)
         if TELEGRAM_ALLOWED_USER_ID:
-            extra_info = f" ({card_role})" if card_role else ""
-            tg_send_text(
-                TELEGRAM_ALLOWED_USER_ID,
-                f"📩 Входящее WA от {card_name}{extra_info} [+{phone}]:\n{text_msg}\n\n"
-                f"(Номер и имя сохранены. Автоответ выключен.)",
-            )
+            contact_label = format_contact_label(phone=phone, chat_id=chat_id, fallback_name=card_name)
+            summary_msg = summarize_wa_incoming(contact_label, text_msg)
+            tg_send_text(TELEGRAM_ALLOWED_USER_ID, summary_msg)
 
     return jsonify({"status": "logged_no_autoreply"})
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
