@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
@@ -29,6 +30,8 @@ TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
 TELEGRAM_ALLOWED_USER_ID = (os.getenv("TELEGRAM_ALLOWED_USER_ID") or "").strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4.1").strip()
+OPENAI_WA_MODEL = (os.getenv("OPENAI_WA_MODEL") or OPENAI_MODEL).strip()
+OPENAI_FALLBACK_MODELS = ("gpt-4.1", "gpt-4o", "gpt-4o-mini")
 OPENAI_IMAGE_MODEL = (os.getenv("OPENAI_IMAGE_MODEL") or "gpt-image-1").strip()
 OPENAI_TTS_MODEL = (os.getenv("OPENAI_TTS_MODEL") or "gpt-4o-mini-tts").strip()
 OPENAI_TTS_VOICE = (os.getenv("OPENAI_TTS_VOICE") or "nova").strip()
@@ -50,6 +53,12 @@ WHATSAPP_WEBHOOK_SECRET = (os.getenv("WHATSAPP_WEBHOOK_SECRET") or "").strip()
 MAX_HISTORY = max(4, min(int(os.getenv("MAX_HISTORY", "20")), 50))
 MAX_FILE_BYTES = max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(25 * 1024 * 1024))))
 OPENAI_TRANSCRIPTION_MODEL = (os.getenv("OPENAI_TRANSCRIPTION_MODEL") or "gpt-transcribe").strip()
+
+WA_EXECUTOR = None
+try:
+    WA_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+except Exception:
+    WA_EXECUTOR = None
 
 session = requests.Session()
 session.headers.update({"User-Agent": "Nikol-Assistant/2.0"})
@@ -227,6 +236,10 @@ def init_db():
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_wa_tasks_chat_status ON wa_tasks(chat_id,status);
+        CREATE TABLE IF NOT EXISTS wa_chat_aliases (
+            alias_id TEXT PRIMARY KEY,
+            canonical_id TEXT NOT NULL
+        );
         """)
         defaults = {
             "user_name": "Семён Викторович",
@@ -283,7 +296,16 @@ def has_prior_wa_incoming(chat_id):
     cid = normalize_wa_chat_id(chat_id)
     if not cid:
         return False
+    aliases = resolve_wa_chat_aliases(cid)
     with db() as conn:
+        if aliases:
+            placeholders = ",".join("?" for _ in aliases)
+            row = conn.execute(
+                f"SELECT 1 FROM messages WHERE platform='whatsapp' AND direction='in' AND chat_id IN ({placeholders}) LIMIT 1",
+                aliases,
+            ).fetchone()
+            if row:
+                return True
         if cid.endswith("@c.us"):
             phone = cid.split("@")[0]
             row = conn.execute(
@@ -312,7 +334,15 @@ def get_recent_messages(platform, chat_id, limit=MAX_HISTORY):
     cid = normalize_wa_chat_id(chat_id) if platform == "whatsapp" else str(chat_id)
     with db() as conn:
         if platform == "whatsapp" and cid:
-            if cid.endswith("@c.us"):
+            aliases = resolve_wa_chat_aliases(cid)
+            if aliases:
+                placeholders = ",".join("?" for _ in aliases)
+                rows = conn.execute(f"""
+                    SELECT platform,chat_id,sender_name,direction,text,created_at
+                    FROM messages WHERE platform='whatsapp' AND chat_id IN ({placeholders})
+                    ORDER BY id DESC LIMIT ?
+                """, (*aliases, limit)).fetchall()
+            elif cid.endswith("@c.us"):
                 phone = cid.split("@")[0]
                 rows = conn.execute("""
                     SELECT platform,chat_id,sender_name,direction,text,created_at
@@ -352,6 +382,10 @@ def get_all_knowledge(limit=150):
                             (limit,)).fetchall()
 
 
+def knowledge_context(limit=60):
+    return "\n".join(f"- {r['fact']}" for r in get_all_knowledge(limit)) or "Пока нет."
+
+
 def remove_knowledge_by_query(query):
     q = (query or "").strip()
     if not q:
@@ -376,18 +410,78 @@ def normalize_phone(value):
     return digits
 
 
+def canonical_wa_chat_id(raw_chat_id):
+    """Единая нормализация WhatsApp chatId (включая 8->7 для KZ/RU и сохранение @lid)."""
+    s = (raw_chat_id or "").strip()
+    if not s:
+        return ""
+    if "@lid" in s.lower():
+        return s.lower()
+    if s.endswith("@g.us"):
+        return s
+    digits = "".join(ch for ch in s.split("@")[0] if ch.isdigit())
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    if digits:
+        return f"{digits}@c.us"
+    return s.lower()
+
+
 def normalize_wa_chat_id(value):
     value = (value or "").strip()
     if not value:
         return ""
     if value.endswith("@g.us"):
         return value
+    if "@lid" in value.lower():
+        return value.lower()
     if value.endswith("@c.us"):
         value = value[:-5]
-    elif value.endswith("@lid"):
-        return value
     phone = normalize_phone(value)
     return f"{phone}@c.us" if phone else ""
+
+
+def link_wa_chat_alias(alias_id, canonical_id):
+    """Связывает альтернативный ID (например @lid или старый номер) с каноническим chat_id."""
+    a = (alias_id or "").strip().lower()
+    c = canonical_wa_chat_id(canonical_id)
+    if not a or not c or a == c:
+        return
+    try:
+        with db() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO wa_chat_aliases(alias_id, canonical_id) VALUES (?, ?)",
+                (a, c),
+            )
+    except Exception as exc:
+        print(f"[WA alias] {exc}")
+
+
+def resolve_wa_chat_aliases(chat_id):
+    """Возвращает все известные варианты chat_id для поиска истории и задач."""
+    raw = (chat_id or "").strip()
+    canon = canonical_wa_chat_id(raw)
+    candidates = {x for x in (raw, canon) if x}
+    if not canon:
+        return list(candidates)
+    try:
+        with db() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
+            )
+            rows = conn.execute(
+                "SELECT alias_id, canonical_id FROM wa_chat_aliases WHERE canonical_id = ? OR alias_id = ?",
+                (canon, raw.lower()),
+            ).fetchall()
+            for r in rows:
+                candidates.add(r["alias_id"])
+                candidates.add(r["canonical_id"])
+    except Exception:
+        pass
+    return [x for x in candidates if x]
 
 
 def is_wa_chat_delegated(chat_id):
@@ -419,6 +513,26 @@ def set_wa_chat_delegated(chat_id, enabled=True):
     chats.add(cid) if enabled else chats.discard(cid)
     set_setting("wa_delegated_chats", json.dumps(sorted(chats)))
     return True
+
+
+def set_wa_chat_delegated_full(chat_id, enabled=True, contact_name=""):
+    """Включает/выключает полный автономный режим WA для чата (без дублей в TG)."""
+    canon = canonical_wa_chat_id(chat_id)
+    if not canon:
+        return ""
+    if contact_name:
+        try:
+            upsert_contact(contact_name, phone=canon.split("@")[0] if "@c.us" in canon else "", chat_id=canon, source="delegate")
+        except Exception:
+            pass
+    set_wa_chat_delegated(canon, bool(enabled))
+    try:
+        set_setting(f"wa_full_mode:{canon}", "1" if enabled else "0")
+        set_setting("wa_mirror_delegated_to_tg", "0")
+        set_setting("legacy_wa_autoreply", "1")
+    except Exception:
+        pass
+    return canon
 
 
 def resolve_contact_chat(target):
@@ -488,6 +602,15 @@ def get_active_wa_task(chat_id):
             row = conn.execute("SELECT * FROM wa_tasks WHERE chat_id LIKE ? AND status='active' ORDER BY id DESC LIMIT 1",
                                (f"{phone}@c.us",)).fetchone()
     return row
+
+
+def active_tasks_context(limit=15):
+    with db() as conn:
+        rows = conn.execute("SELECT id,chat_id,contact_name,goal FROM wa_tasks WHERE status='active' ORDER BY id DESC LIMIT ?",
+                            (limit,)).fetchall()
+    if not rows:
+        return "нет"
+    return "; ".join(f"#{r['id']} {r['contact_name'] or r['chat_id']}: {r['goal']}" for r in rows)
 
 
 def finish_wa_task(task_id, summary=""):
@@ -774,7 +897,7 @@ def wa_send_humanlike(chat_id, text):
     if not clean:
         return False, "Пустое сообщение."
     wa_show_typing(chat_id)
-    delay = min(8.0, max(2.0, len(clean) / 110.0))
+    delay = min(4.0, max(0.8, len(clean) / 220.0))
     time.sleep(delay)
     return wa_send_message(chat_id, clean)
 
@@ -970,12 +1093,83 @@ def response_text(data):
     return "\n".join(parts).strip()
 
 
+def _call_openai_with_model(model_name, messages, temperature=0.2, use_web=False):
+    instructions = ""
+    input_items = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if role == "system":
+            instructions = (instructions + "\n" + content).strip() if instructions else content
+        else:
+            input_items.append({"role": role, "content": content})
+    payload = {
+        "model": model_name,
+        "instructions": instructions or "Ты помощник.",
+        "input": input_items or [{"role": "user", "content": ""}],
+        "store": False,
+    }
+    if use_web:
+        payload["tools"] = [{"type": "web_search_preview"}]
+    data, err = openai_request(payload, timeout=90)
+    if err:
+        raise RuntimeError(err)
+    return response_text(data)
+
+
+def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use_web=False):
+    models = []
+    for m in (preferred_model, OPENAI_MODEL, OPENAI_WA_MODEL, *OPENAI_FALLBACK_MODELS):
+        if m and m not in models:
+            models.append(m)
+    last_err = None
+    for model_name in models:
+        try:
+            return _call_openai_with_model(model_name, messages, temperature=temperature, use_web=use_web)
+        except Exception as exc:
+            last_err = exc
+            print(f"[OpenAI fallback] model={model_name} err={exc}")
+    raise last_err or RuntimeError("OpenAI unavailable")
+
+
+def detect_wa_delegation_intent(owner_text):
+    """Распознаёт естественные фразы вроде 'разрешаю общаться/отвечать' без слова 'поручаю'."""
+    txt = (owner_text or "").strip()
+    if not txt or not OPENAI_API_KEY:
+        return None
+    prompt = (
+        "Определи, даёт или снимает ли владелец разрешение ассистенту Николь автономно общаться "
+        "в WhatsApp с контактом (любые формулировки: 'разрешаю', 'пусть отвечает', 'дай полные права', "
+        "'запрети', 'не отвечай'). Верни ТОЛЬКО JSON: "
+        '{"action":"allow|revoke|none","target":"имя или телефон","full_access":true}'
+    )
+    try:
+        resp = openai_chat_with_fallback(
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": txt},
+            ],
+            preferred_model=OPENAI_MODEL,
+            temperature=0,
+        )
+        raw = (resp or "").strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`").replace("json", "", 1).strip()
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("action") in ("allow", "revoke"):
+            return data
+    except Exception as exc:
+        print(f"[WA intent] {exc}")
+    return None
+
+
 def build_system_instruction(platform="telegram"):
     name = get_setting("assistant_name", "Николь")
     user = get_setting("user_name", "Семён Викторович")
     style = get_setting("tg_style" if platform == "telegram" else "wa_style", "живой и деловой")
-    facts = "\n".join(f"- {r['fact']}" for r in get_all_knowledge(60)) or "Пока нет."
+    facts = knowledge_context(60)
     delegated = ", ".join(get_wa_delegated_chats()) or "нет"
+    tasks = active_tasks_context()
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         f"Ты — {name}, личный AI-ассистент и секретарь владельца ({user}).",
@@ -985,6 +1179,7 @@ def build_system_instruction(platform="telegram"):
         "Никогда не выдумывай факты, финансы, переписки и статусы.",
         f"Контакты:\n{contact_context()}",
         f"Память и правила:\n{facts}",
+        f"Активные поручения WhatsApp: {tasks}",
     ]
     if platform == "telegram":
         lines += [
@@ -992,7 +1187,9 @@ def build_system_instruction(platform="telegram"):
             "Владелец может ставить поручения для WhatsApp — например, договориться о встрече, "
             "узнать информацию, уточнить детали или вести диалог с контактом. "
             "Для запуска нового поручения используй тег: "
-            '[WA_TASK: {"target":"имя или номер","goal":"цель","rules":"ограничения"}]',
+            '[WA_TASK: {"target":"имя или номер","goal":"цель","rules":"ограничения","opening_message":"опционально"}]',
+            "Для включения/снятия полного автономного режима в WhatsApp (на любое «разрешаю общаться/отвечать»): "
+            '[WA_DELEGATE: {"target":"имя или номер","enable":true}]',
             "Для дополнительного указания по активному поручению: "
             '[WA_GUIDE: {"target":"имя или номер","instruction":"что уточнить или изменить"}]',
             "Для остановки поручения: "
@@ -1037,16 +1234,33 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
                if platform == "whatsapp" and role == "user" else row["text"])
         input_items.append({"role": role, "content": txt})
     input_items.append({"role": "user", "content": content})
-    payload = {"model": OPENAI_MODEL, "instructions": build_system_instruction(platform),
-               "input": input_items, "store": False}
-    if allow_web:
-        payload["tools"] = [{"type": "web_search_preview"}]
-    data, err = openai_request(payload)
-    return ("", err) if err else (response_text(data) or "Готово.", "")
+
+    model_to_use = OPENAI_WA_MODEL if platform == "whatsapp" else OPENAI_MODEL
+    models = []
+    for m in (model_to_use, OPENAI_MODEL, *OPENAI_FALLBACK_MODELS):
+        if m and m not in models:
+            models.append(m)
+    last_err = ""
+    for m in models:
+        payload = {
+            "model": m,
+            "instructions": build_system_instruction(platform),
+            "input": input_items,
+            "store": False,
+        }
+        if allow_web:
+            payload["tools"] = [{"type": "web_search_preview"}]
+        data, err = openai_request(payload)
+        if not err:
+            return (response_text(data) or "Готово.", "")
+        last_err = err
+        print(f"[ask_ai fallback] platform={platform} model={m} err={err}")
+    return ("", last_err)
 
 
 def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64=""):
-    task = get_active_wa_task(chat_id)
+    aliases = resolve_wa_chat_aliases(chat_id)
+    task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
     task_block = (
         f"АКТИВНОЕ ПОРУЧЕНИЕ #{task['id']}:\n"
         f"Цель: {task['goal']}\n"
@@ -1118,7 +1332,7 @@ def openai_tts(text):
 # =============================================================================
 # ACTIONS / TAGS / FILES
 # =============================================================================
-TAG_RE = re.compile(r"\[(LEARN|FORGET|SET_STYLE|FINANCE|SAVE_CONTACT|SEND_WA|WA_TASK|WA_GUIDE|WA_STOP|GEN_IMAGE|GEN_DOC)\s*:\s*([\s\S]*?)\]")
+TAG_RE = re.compile(r"\[(LEARN|FORGET|SET_STYLE|FINANCE|SAVE_CONTACT|SEND_WA|WA_TASK|WA_DELEGATE|WA_GUIDE|WA_STOP|GEN_IMAGE|GEN_DOC)\s*:\s*([\s\S]*?)\]")
 WA_DONE_RE = re.compile(r"\[WA_TASK_DONE\s*:\s*([\s\S]*?)\]")
 WA_NEED_OWNER_RE = re.compile(r"\[WA_NEED_OWNER\s*:\s*([\s\S]*?)\]")
 
@@ -1138,7 +1352,7 @@ def _extract_target_and_goal_from_owner_text(text):
     phone_match = re.search(r"(\+?\d[\d\-\s\(\)]{8,}\d)", raw)
     target = normalize_phone(phone_match.group(1)) if phone_match else ""
     if not target:
-        m = re.search(r"(?:поручение|напиши|спроси|узнай|договорись|свяжись)\s+(?:с|у|для)?\s*([А-ЯЁA-Z][а-яёa-zA-Z0-9_-]{1,30})", raw)
+        m = re.search(r"(?:поручение|напиши|спроси|узнай|договорись|свяжись|разрешаю|отвечай)\s+(?:с|у|для)?\s*([А-ЯЁA-Z][а-яёa-zA-Z0-9_-]{1,30})", raw)
         if m:
             target = m.group(1).strip()
     return target, raw
@@ -1149,7 +1363,7 @@ def _fallback_wa_action_from_owner_text(tg_chat_id, owner_text):
     low = raw.lower()
     if not raw:
         return []
-    if any(k in low for k in ("останови поручение", "стоп поручение", "отмени поручение", "хватит писать")):
+    if any(k in low for k in ("останови поручение", "стоп поручение", "отмени поручение", "хватит писать", "запрети отвечать")):
         target, _ = _extract_target_and_goal_from_owner_text(raw)
         if target:
             return [f"[WA_STOP: {json.dumps({'target': target}, ensure_ascii=False)}]"]
@@ -1251,6 +1465,19 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     _owner_report_text(f"Отправлено в WhatsApp ({cid}).")
                     if ok else f"Ошибка WhatsApp: {res}"
                 )
+        elif tag == "WA_DELEGATE":
+            obj = parse_json_tag(payload) or {}
+            target = str(obj.get("target") or obj.get("to") or obj.get("phone") or "").strip()
+            enable = bool(obj.get("enable", True))
+            cid, err = resolve_contact_chat(target)
+            raw_cid = cid or canonical_wa_chat_id(target)
+            if raw_cid:
+                canon = set_wa_chat_delegated_full(raw_cid, enabled=enable, contact_name=target)
+                notes.append(
+                    f"{'✅ Полный режим WA включён' if enable else '🛑 Делегирование WA снято'} для {canon} (без дублей в TG)."
+                )
+            else:
+                notes.append(f"Не удалось определить чат WA для «{target}» ({err or 'уточните номер'}).")
         elif tag == "WA_TASK":
             obj = parse_json_tag(payload) or {}
             target = obj.get("target") or obj.get("to") or obj.get("phone") or ""
@@ -1265,6 +1492,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 notes.append("Не создала поручение: Green-API не настроен.")
             else:
                 label = contact_label(cid, target)
+                set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
                 task_id = create_wa_task(cid, label, goal, rules)
                 opening = (obj.get("opening_message") or "").strip()
                 if not opening:
@@ -1473,7 +1701,7 @@ def handle_command(chat_id, text):
         last_sync = get_setting("wa_last_weekly_sync", "") or "ещё не выполнялась"
         tg_send_text(chat_id,
                      f"⚙️ Статус Николь\n"
-                     f"Модель: {OPENAI_MODEL}\n"
+                     f"Модель: {OPENAI_MODEL} (WA: {OPENAI_WA_MODEL})\n"
                      f"WhatsApp (Green-API): {'подключён' if wa_is_configured() else 'не настроен'}\n"
                      f"Активных поручений: {active_tasks_count}\n"
                      f"Разрешённых WA-чатов: {len(get_wa_delegated_chats())}\n"
@@ -1500,6 +1728,25 @@ def is_allowed_tg_user(user_id):
     if not TELEGRAM_ALLOWED_USER_ID:
         return True
     return str(user_id) == str(TELEGRAM_ALLOWED_USER_ID)
+
+
+def _handle_owner_delegation_intent(chat_id, text):
+    intent = detect_wa_delegation_intent(text)
+    if not intent or not intent.get("target"):
+        return False
+    target = str(intent["target"]).strip()
+    enable = intent.get("action") == "allow"
+    cid, _ = resolve_contact_chat(target)
+    raw_cid = cid or canonical_wa_chat_id(target)
+    if not raw_cid:
+        return False
+    canon = set_wa_chat_delegated_full(raw_cid, enabled=enable, contact_name=target)
+    tg_send_text(
+        chat_id,
+        f"{'✅ Разрешение выдано (полный режим, веб-поиск, без дублей в TG)' if enable else '🛑 Доступ закрыт'}: {canon}",
+        keyboard=True,
+    )
+    return True
 
 
 def process_telegram_update(update):
@@ -1572,6 +1819,9 @@ def process_telegram_update(update):
     log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
     if text:
         log_owner_command(chat_id, text)
+        if _handle_owner_delegation_intent(chat_id, text):
+            return
+
     with typing_heartbeat("telegram", chat_id):
         reply, err = ask_ai("telegram", chat_id, text, image_b64=image_b64, allow_web=True)
         if err:
@@ -1597,13 +1847,20 @@ def verify_webhook_secret(expected):
 def _process_whatsapp_payload(payload):
     if not isinstance(payload, dict):
         return
-    if payload.get("typeWebhook") != "incomingMessageReceived":
+    event_type = (payload.get("typeWebhook") or "").strip()
+    if event_type not in ("incomingMessageReceived", "editedMessage"):
         return
     msg_id = str(payload.get("idMessage") or "")
-    if msg_id and not mark_update_once(f"wa:{msg_id}"):
+    ts = str(payload.get("timestamp") or "")
+    dedupe_key = f"wa:{event_type}:{msg_id}:{ts}" if event_type == "editedMessage" else f"wa:{msg_id}"
+    if msg_id and not mark_update_once(dedupe_key):
         return
     sender = payload.get("senderData") or {}
-    cid = normalize_wa_chat_id(sender.get("chatId") or "")
+    raw_chat = sender.get("chatId") or sender.get("sender") or ""
+    cid = normalize_wa_chat_id(raw_chat) or canonical_wa_chat_id(raw_chat)
+    canon = canonical_wa_chat_id(raw_chat)
+    if raw_chat and canon and raw_chat.lower() != canon.lower():
+        link_wa_chat_alias(raw_chat, canon)
     if not cid or cid.endswith("@g.us"):
         return
     if sender.get("sender") == "me" or payload.get("fromMe") is True:
@@ -1623,6 +1880,14 @@ def _process_whatsapp_payload(payload):
         text = ((md.get("textMessageData") or {}).get("textMessage") or "").strip()
     elif mtype == "extendedTextMessage":
         text = ((md.get("extendedTextMessageData") or {}).get("text") or "").strip()
+    elif mtype == "editedMessage":
+        edited = md.get("editedMessageData") or {}
+        text = (
+            edited.get("textMessage")
+            or (edited.get("extendedTextMessageData") or {}).get("text")
+            or (edited.get("textMessageData") or {}).get("textMessage")
+            or ""
+        ).strip()
     elif mtype in ("quotedMessage", "buttonsResponseMessage", "listResponseMessage"):
         text = (((md.get("extendedTextMessageData") or {}).get("text"))
                 or ((md.get("textMessageData") or {}).get("textMessage"))
@@ -1685,14 +1950,16 @@ def _process_whatsapp_payload(payload):
 
     label = contact_label(cid, display_name)
     is_first_time = not has_prior_wa_incoming(cid)
-    log_message("whatsapp", cid, label, "in", text)
+    logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
+    log_message("whatsapp", cid, label, "in", logged_text)
 
-    active_task = get_active_wa_task(cid)
-    delegated = is_wa_chat_delegated(cid)
+    aliases = resolve_wa_chat_aliases(cid)
+    active_task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
+    delegated = any(is_wa_chat_delegated(x) for x in aliases)
     legacy_autoreply = get_setting("legacy_wa_autoreply", "1") == "1"
     notify_all = get_setting("wa_notify_all_incoming", "0") == "1"
     mirror_to_tg = get_setting("wa_mirror_delegated_to_tg", "0") == "1"
-    print(f"[WA webhook] cid={cid} first={is_first_time} delegated={delegated} active_task={active_task['id'] if active_task else None} legacy={legacy_autoreply}")
+    print(f"[WA webhook] event={event_type} cid={cid} first={is_first_time} delegated={delegated} active_task={active_task['id'] if active_task else None} legacy={legacy_autoreply}")
 
     if delegated and (active_task or legacy_autoreply):
         with typing_heartbeat("whatsapp", cid):
@@ -1713,14 +1980,13 @@ def _process_whatsapp_payload(payload):
                             notify_owner(report)
                 else:
                     notify_owner(f"❌ Не удалось отправить сообщение {label} в WhatsApp: {res}")
-            if done_match and ("останови" in (active_task["rules"] or "").lower() or "заверши" in (active_task["rules"] or "").lower()):
+            if done_match and active_task and ("останови" in (active_task["rules"] or "").lower() or "заверши" in (active_task["rules"] or "").lower()):
                 raw_done = done_match.group(1).strip()
                 done_obj = parse_json_tag(raw_done) or {}
                 summary = (done_obj.get("summary") or raw_done or "Задача выполнена").strip()
-                if active_task:
-                    finish_wa_task(active_task["id"], summary)
+                finish_wa_task(active_task["id"], summary)
                 if mirror_to_tg:
-                    notify_owner(f"✅ Поручение #{active_task['id'] if active_task else ''} завершено.\nКонтакт: {label}\nИтог: {summary}")
+                    notify_owner(f"✅ Поручение #{active_task['id']} завершено.\nКонтакт: {label}\nИтог: {summary}")
             elif need_owner_match and active_task:
                 question = need_owner_match.group(1).strip()
                 notify_owner(f"🙋 {label} в WhatsApp задал вопрос:\n{question}")
@@ -1728,10 +1994,10 @@ def _process_whatsapp_payload(payload):
         if notify_all or is_first_time:
             prefix = "🆕 Первое сообщение в WhatsApp" if is_first_time else "📥 Сообщение в WhatsApp"
             notify_owner(
-                f"{prefix} от {label} ({cid}):\n{text}"
+                f"{prefix} от {label} ({cid}):\n{logged_text}"
             )
         else:
-            summary = summarize_wa(cid, label, text)
+            summary = summarize_wa(cid, label, logged_text)
             if summary:
                 notify_owner(summary)
 
@@ -1741,7 +2007,10 @@ def telegram_webhook():
     if not verify_webhook_secret(TELEGRAM_WEBHOOK_SECRET):
         return jsonify({"ok": False}), 401
     payload = request.get_json(silent=True) or {}
-    threading.Thread(target=process_telegram_update, args=(payload,), daemon=True).start()
+    if WA_EXECUTOR is not None:
+        WA_EXECUTOR.submit(process_telegram_update, payload)
+    else:
+        threading.Thread(target=process_telegram_update, args=(payload,), daemon=True).start()
     return jsonify({"ok": True})
 
 
@@ -1750,7 +2019,10 @@ def whatsapp_webhook():
     if not verify_webhook_secret(WHATSAPP_WEBHOOK_SECRET):
         return jsonify({"ok": False}), 401
     payload = request.get_json(silent=True) or {}
-    threading.Thread(target=lambda: _process_whatsapp_payload(payload), daemon=True).start()
+    if WA_EXECUTOR is not None:
+        WA_EXECUTOR.submit(_process_whatsapp_payload, payload)
+    else:
+        threading.Thread(target=_process_whatsapp_payload, args=(payload,), daemon=True).start()
     return jsonify({"ok": True})
 
 
