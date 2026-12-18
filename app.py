@@ -48,6 +48,7 @@ _last_db_backup = 0.0
 WA_WEEKLY_SYNC_INTERVAL = max(3600, int(os.getenv("WA_WEEKLY_SYNC_INTERVAL", str(7 * 24 * 3600))))
 WA_AUTO_SYNC_ON_START = (os.getenv("WA_AUTO_SYNC_ON_START") or "1").strip() == "1"
 WA_AUTO_SYNC_MINUTES = max(60, int(os.getenv("WA_AUTO_SYNC_MINUTES", "10080")))
+OUTBOX_RETRY_INTERVAL = max(15, int(os.getenv("OUTBOX_RETRY_INTERVAL", "60")))
 _last_wa_weekly_sync = 0.0
 _wa_sync_lock = threading.Lock()
 TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
@@ -159,6 +160,42 @@ def restore_database_from_bytes(raw_bytes):
                 pass
 
 
+def restore_latest_backup_if_needed():
+    """Восстанавливает БД из последнего снимка, если основной файл отсутствует или повреждён."""
+    needs_restore = False
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+        needs_restore = True
+    else:
+        try:
+            check = sqlite3.connect(DB_PATH, timeout=10)
+            try:
+                integrity = check.execute("PRAGMA integrity_check").fetchone()
+                tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not integrity or integrity[0] != "ok" or not {"settings", "contacts", "messages"}.issubset(tables):
+                    needs_restore = True
+            finally:
+                check.close()
+        except Exception:
+            needs_restore = True
+    if not needs_restore or not os.path.isdir(DB_BACKUP_DIR):
+        return False
+    copies = sorted(
+        (os.path.join(DB_BACKUP_DIR, name) for name in os.listdir(DB_BACKUP_DIR) if name.endswith(".sqlite3")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    for backup_path in copies:
+        try:
+            with open(backup_path, "rb") as f:
+                ok, info = restore_database_from_bytes(f.read())
+            if ok:
+                print(f"[Николь] БД автоматически восстановлена из {backup_path}: {info}")
+                return True
+        except Exception as exc:
+            print(f"[Николь] Ошибка автовосстановления из {backup_path}:", repr(exc))
+    return False
+
+
 def export_state_snapshot_json(max_messages=2000):
     """Дополнительный экспорт настроек, памяти, контактов, поручений и переписки в JSON."""
     with db() as conn:
@@ -242,6 +279,17 @@ def init_db():
             alias_id TEXT PRIMARY KEY,
             canonical_id TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS outbox_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel TEXT NOT NULL,
+            target TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at REAL NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbox_retry ON outbox_queue(next_retry_at, id);
         """)
         defaults = {
             "user_name": "Семён Викторович",
@@ -252,11 +300,8 @@ def init_db():
             "wa_allow_all_chats": "1",
             "legacy_wa_autoreply": "1",
             "wa_facts_only_reports": "1",
-            "wa_mirror_delegated_to_tg": "0",
+            "tg_mirror_delegated_to_tg": "0",
             "wa_last_weekly_sync": "",
-            "last_wa_sender_chat_id": "",
-            "last_wa_sender_name": "",
-            "last_wa_sender_phone": "",
             "tg_voice_no_text_dup": "1",
         }
         for key, value in defaults.items():
@@ -275,6 +320,93 @@ def set_setting(key, value):
             INSERT INTO settings(key,value) VALUES(?,?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value
         """, (key, str(value)))
+
+
+def enqueue_outbox(channel, target, payload, last_error=""):
+    """Сохраняет неотправленное сообщение для автоматического ретрая после возобновления сервисов."""
+    try:
+        with db() as conn:
+            conn.execute(
+                """
+                INSERT INTO outbox_queue(channel,target,payload_json,attempts,next_retry_at,last_error,created_at)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    str(channel),
+                    str(target),
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    1,
+                    time.time() + OUTBOX_RETRY_INTERVAL,
+                    str(last_error)[:500],
+                    now_iso(),
+                ),
+            )
+    except Exception as exc:
+        print("[Outbox enqueue]", repr(exc))
+
+
+def flush_outbox_once(limit=25):
+    """Повторно отправляет зависшие сообщения WhatsApp/Telegram после восстановления оплаты или сети."""
+    now_ts = time.time()
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM outbox_queue WHERE next_retry_at <= ? ORDER BY id ASC LIMIT ?",
+                (now_ts, int(limit)),
+            ).fetchall()
+    except Exception as exc:
+        print("[Outbox read]", repr(exc))
+        return 0
+    sent = 0
+    for row in rows:
+        channel = row["channel"]
+        target = row["target"]
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            payload = {}
+        ok = False
+        err = ""
+        if channel == "whatsapp":
+            text = (payload.get("text") or "").strip()
+            if text and wa_is_configured():
+                ok, err = wa_send_message(target, text, _allow_queue=False)
+        elif channel == "telegram":
+            text = (payload.get("text") or "").strip()
+            if text and TELEGRAM_BOT_TOKEN:
+                res = tg_api("sendMessage", {"chat_id": target, "text": text[:3900]})
+                ok = bool(res and res.get("ok"))
+                err = "Telegram API error" if not ok else ""
+        try:
+            with db() as conn:
+                if ok:
+                    conn.execute("DELETE FROM outbox_queue WHERE id=?", (row["id"],))
+                    sent += 1
+                else:
+                    attempts = int(row["attempts"] or 0) + 1
+                    backoff = min(3600, OUTBOX_RETRY_INTERVAL * (2 ** min(attempts, 6)))
+                    conn.execute(
+                        "UPDATE outbox_queue SET attempts=?, next_retry_at=?, last_error=? WHERE id=?",
+                        (attempts, time.time() + backoff, (err or "retry")[:500], row["id"]),
+                    )
+        except Exception as exc:
+            print("[Outbox update]", repr(exc))
+    return sent
+
+
+def _start_outbox_retry_loop():
+    def worker():
+        time.sleep(10)
+        while True:
+            try:
+                flushed = flush_outbox_once()
+                if flushed:
+                    print(f"[Outbox] Доставлено отложенных сообщений: {flushed}")
+            except Exception as exc:
+                print("[Outbox loop]", repr(exc))
+            time.sleep(OUTBOX_RETRY_INTERVAL)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def mark_update_once(key):
@@ -424,7 +556,9 @@ def is_all_chats_target(target):
 def canonical_wa_chat_id(raw_chat_id):
     """Единая нормализация WhatsApp chatId (включая 8->7 для KZ/RU и сохранение @lid)."""
     s = (raw_chat_id or "").strip()
-    if not s or is_all_chats_target(s):
+    if not s:
+        return ""
+    if is_all_chats_target(s):
         return ""
     if "@lid" in s.lower():
         return s.lower()
@@ -461,6 +595,9 @@ def link_wa_chat_alias(alias_id, canonical_id):
     try:
         with db() as conn:
             conn.execute(
+                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
+            )
+            conn.execute(
                 "INSERT OR REPLACE INTO wa_chat_aliases(alias_id, canonical_id) VALUES (?, ?)",
                 (a, c),
             )
@@ -477,6 +614,9 @@ def resolve_wa_chat_aliases(chat_id):
         return list(candidates)
     try:
         with db() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS wa_chat_aliases (alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL)"
+            )
             rows = conn.execute(
                 "SELECT alias_id, canonical_id FROM wa_chat_aliases WHERE canonical_id = ? OR alias_id = ?",
                 (canon, raw.lower()),
@@ -834,11 +974,14 @@ def tg_send_text(chat_id, text, keyboard=False):
     except Exception as exc:
         print("[Telegram history]", repr(exc))
     for i in range(0, len(text), 3900):
-        payload = {"chat_id": chat_id, "text": text[i:i + 3900]}
+        chunk = text[i:i + 3900]
+        payload = {"chat_id": chat_id, "text": chunk}
         if keyboard:
             payload["reply_markup"] = tg_main_keyboard()
             keyboard = False
-        tg_api("sendMessage", payload)
+        res = tg_api("sendMessage", payload)
+        if not res or not res.get("ok"):
+            enqueue_outbox("telegram", str(chat_id), {"text": chunk}, "Telegram send failed")
 
 
 def tg_send_document(chat_id, content, filename, caption=""):
@@ -920,21 +1063,30 @@ def wa_send_humanlike(chat_id, text):
     return wa_send_message(chat_id, clean)
 
 
-def wa_send_message(chat_id, text):
+def wa_send_message(chat_id, text, _allow_queue=True):
     cid = (chat_id or "").strip()
     if cid.endswith("@g.us"):
         return False, "Отправка в группы WhatsApp запрещена."
     cid = normalize_wa_chat_id(cid)
-    if not cid or not wa_is_configured():
-        return False, "Некорректный чат или Green-API не настроен."
+    if not cid:
+        return False, "Некорректный чат."
+    if not wa_is_configured():
+        if _allow_queue:
+            enqueue_outbox("whatsapp", cid, {"text": str(text)[:4000]}, "Green-API не настроен")
+        return False, "Green-API не настроен (сообщение поставлено в очередь)."
     try:
         r = session.post(green_url("sendMessage"),
                          json={"chatId": cid, "message": str(text)[:4000]}, timeout=30)
         if r.status_code == 200:
             log_message("whatsapp", cid, "Николь", "out", text)
             return True, "ok"
-        return False, f"Green-API {r.status_code}: {r.text[:250]}"
+        err = f"Green-API {r.status_code}: {r.text[:250]}"
+        if _allow_queue and r.status_code in (401, 402, 403, 429, 500, 502, 503, 504):
+            enqueue_outbox("whatsapp", cid, {"text": str(text)[:4000]}, err)
+        return False, err
     except requests.RequestException as exc:
+        if _allow_queue:
+            enqueue_outbox("whatsapp", cid, {"text": str(text)[:4000]}, str(exc))
         return False, str(exc)
 
 
@@ -991,8 +1143,8 @@ def wa_fetch_recent_chats(limit=10):
         return []
 
 
-def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
-    """Автосинхронизация контактов и недавних входящих WhatsApp для контекста."""
+def wa_sync_contacts_and_messages(minutes=10080, force=False):
+    """Синхронизация контактов и недавних входящих WhatsApp для контекста."""
     global _last_wa_weekly_sync
     if not wa_is_configured():
         return {"ok": False, "contacts": 0, "messages": 0}
@@ -1000,7 +1152,6 @@ def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
         return {"ok": False, "contacts": 0, "messages": 0}
     synced_contacts = 0
     synced_messages = 0
-    latest_sender = None
     try:
         now_ts = time.time()
         last_iso = get_setting("wa_last_weekly_sync", "")
@@ -1026,10 +1177,10 @@ def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
                         continue
                     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
                     name = (item.get("name") or item.get("contactName") or phone or cid).strip()
-                    upsert_contact(name, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_auto_sync")
+                    upsert_contact(name, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_sync")
                     synced_contacts += 1
         except Exception as exc:
-            print("[WA auto sync contacts]", repr(exc))
+            print("[WA sync contacts]", repr(exc))
 
         try:
             rm = session.get(green_url("lastIncomingMessages"), params={"minutes": int(minutes)}, timeout=30)
@@ -1046,7 +1197,7 @@ def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
                         continue
                     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
                     label = (sender.get("senderName") or sender.get("senderContactName") or phone or cid).strip()
-                    upsert_contact(label, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_auto_sync")
+                    upsert_contact(label, phone=phone, chat_id=cid, source="wa_sync")
                     md = item.get("messageData") or {}
                     body = ((md.get("textMessageData") or {}).get("textMessage")
                             or (md.get("extendedTextMessageData") or {}).get("text")
@@ -1054,20 +1205,12 @@ def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
                     if body:
                         log_message("whatsapp", cid, label, "in", body)
                         synced_messages += 1
-                        latest_sender = (cid, label, phone)
         except Exception as exc:
-            print("[WA auto sync messages]", repr(exc))
-
-        if latest_sender:
-            l_cid, l_label, l_phone = latest_sender
-            set_setting("last_wa_sender_chat_id", l_cid)
-            set_setting("last_wa_sender_name", l_label)
-            if l_phone:
-                set_setting("last_wa_sender_phone", l_phone)
+            print("[WA sync messages]", repr(exc))
 
         _last_wa_weekly_sync = time.time()
         set_setting("wa_last_weekly_sync", now_iso())
-        print(f"[WA auto sync] contacts={synced_contacts} messages={synced_messages}")
+        print(f"[WA sync] contacts={synced_contacts} messages={synced_messages}")
         return {"ok": True, "contacts": synced_contacts, "messages": synced_messages}
     finally:
         _wa_sync_lock.release()
@@ -1075,14 +1218,12 @@ def wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False):
 
 def _start_weekly_wa_sync_loop():
     def worker():
+        time.sleep(8)
         if WA_AUTO_SYNC_ON_START and wa_is_configured():
             try:
-                time.sleep(3)
                 wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=True)
             except Exception as exc:
                 print("[WA startup sync]", repr(exc))
-        else:
-            time.sleep(20)
         while True:
             try:
                 wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=False)
@@ -1213,9 +1354,6 @@ def build_system_instruction(platform="telegram"):
     allow_all = get_setting("wa_allow_all_chats", "1") == "1"
     delegated = "все личные чаты" if allow_all else (", ".join(get_wa_delegated_chats()) or "нет")
     tasks = active_tasks_context()
-    last_wa_cid = get_setting("last_wa_sender_chat_id", "")
-    last_wa_name = get_setting("last_wa_sender_name", "")
-    last_wa_phone = get_setting("last_wa_sender_phone", "")
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         f"Ты — {name}, личный AI-ассистент и секретарь владельца ({user}).",
@@ -1223,7 +1361,6 @@ def build_system_instruction(platform="telegram"):
         f"Стиль общения: {style}. Пиши по-русски, без канцелярита и воды.",
         "У тебя есть доступ к веб-поиску для актуальных фактов (погода, курс, новости, время в регионах).",
         "Никогда не выдумывай факты, финансы, переписки и статусы.",
-        f"Последний входящий в WhatsApp: {last_wa_name or 'нет'} (chat_id: {last_wa_cid or 'нет'}, тел: {last_wa_phone or 'нет'}).",
         f"Контакты:\n{contact_context()}",
         f"Память и правила:\n{facts}",
         f"Активные поручения WhatsApp: {tasks}",
@@ -1305,12 +1442,13 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
     return ("", last_err)
 
 
-def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64=""):
+def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is_first_time=False):
     aliases = resolve_wa_chat_aliases(chat_id)
     task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
     cid = normalize_wa_chat_id(chat_id)
     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
-    sender_ctx = f"Собеседник: {sender_name}" + (f" (номер: +{phone}, чат: {cid})" if phone else f" (чат: {cid})")
+    first_note = " (первое сообщение в новом чате)" if is_first_time else ""
+    sender_ctx = f"Собеседник: {sender_name}" + (f" (номер: +{phone}, чат: {cid}){first_note}" if phone else f" (чат: {cid}){first_note}")
     task_block = (
         f"АКТИВНОЕ ПОРУЧЕНИЕ #{task['id']}:\n"
         f"Цель: {task['goal']}\n"
@@ -1785,6 +1923,7 @@ def handle_command(chat_id, text):
     if cmd in ("⚙️ Настройки и Статус", "/status"):
         with db() as conn:
             active_tasks_count = conn.execute("SELECT COUNT(*) FROM wa_tasks WHERE status='active'").fetchone()[0]
+            outbox_count = conn.execute("SELECT COUNT(*) FROM outbox_queue").fetchone()[0]
         last_sync = get_setting("wa_last_weekly_sync", "") or "ещё не выполнялась"
         allow_all = get_setting("wa_allow_all_chats", "1") == "1"
         tg_send_text(chat_id,
@@ -1792,6 +1931,7 @@ def handle_command(chat_id, text):
                      f"Модель: {OPENAI_MODEL} (WA: {OPENAI_WA_MODEL})\n"
                      f"WhatsApp (Green-API): {'подключён' if wa_is_configured() else 'не настроен'}\n"
                      f"Активных поручений: {active_tasks_count}\n"
+                     f"В очереди ретрая (outbox): {outbox_count}\n"
                      f"Режим WA: {'все личные чаты' if allow_all else f'{len(get_wa_delegated_chats())} разрешённых'}\n"
                      f"Автоответ в делегированных WA: {'вкл' if get_setting('legacy_wa_autoreply','1')=='1' else 'выкл'}\n"
                      f"Дублирование делегированных WA в TG: {'вкл' if get_setting('wa_mirror_delegated_to_tg','0')=='1' else 'выкл'}\n"
@@ -1804,6 +1944,10 @@ def handle_command(chat_id, text):
     if low == "/sync_wa":
         res = wa_sync_contacts_and_messages(minutes=WA_AUTO_SYNC_MINUTES, force=True)
         tg_send_text(chat_id, f"Синхронизация WA: контактов {res.get('contacts', 0)}, сообщений {res.get('messages', 0)}.")
+        return True
+    if low == "/flush_outbox":
+        sent = flush_outbox_once(limit=50)
+        tg_send_text(chat_id, f"Очередь ретрая обработана, отправлено: {sent}.")
         return True
     if low.startswith("/learn "):
         fact = cmd[7:].strip()
@@ -2088,10 +2232,6 @@ def _process_whatsapp_payload(payload):
     is_first_time = not has_prior_wa_incoming(cid)
     logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
     log_message("whatsapp", cid, label, "in", logged_text)
-    set_setting("last_wa_sender_chat_id", cid)
-    set_setting("last_wa_sender_name", label)
-    if phone:
-        set_setting("last_wa_sender_phone", phone)
 
     aliases = resolve_wa_chat_aliases(cid)
     active_task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
@@ -2102,9 +2242,9 @@ def _process_whatsapp_payload(payload):
 
     if delegated and (active_task or legacy_autoreply):
         with typing_heartbeat("whatsapp", cid):
-            first_note = " (первое сообщение в новом чате, отвечай вежливо и по делу)" if is_first_time else ""
-            reply, err = ask_wa_delegated_reply(cid, label, f"{text}{first_note}", image_b64=image_b64)
+            reply, err = ask_wa_delegated_reply(cid, label, text, image_b64=image_b64, is_first_time=is_first_time)
             if err:
+                enqueue_outbox("whatsapp", cid, {"text": text}, f"AI error: {err}")
                 notify_owner(f"⚠️ Ошибка ответа Николь в WhatsApp ({label}): {err}")
                 return
             done_match = WA_DONE_RE.search(reply or "")
@@ -2166,7 +2306,18 @@ def whatsapp_webhook():
 
 @app.get("/health")
 def health():
-    return jsonify({"ok": True, "tasks": len(active_wa_tasks()), "wa_configured": wa_is_configured()})
+    queued = 0
+    try:
+        with db() as conn:
+            queued = conn.execute("SELECT COUNT(*) FROM outbox_queue").fetchone()[0]
+    except Exception:
+        queued = -1
+    return jsonify({
+        "ok": True,
+        "tasks": len(active_wa_tasks()),
+        "wa_configured": wa_is_configured(),
+        "outbox_queued": queued,
+    })
 
 
 def run_polling():
@@ -2182,10 +2333,16 @@ def run_polling():
             threading.Thread(target=process_telegram_update, args=(upd,), daemon=True).start()
 
 
-init_db()
-maybe_backup_database(force=True)
-atexit.register(lambda: maybe_backup_database(force=True))
-_start_weekly_wa_sync_loop()
+try:
+    restore_latest_backup_if_needed()
+    init_db()
+    maybe_backup_database(force=True)
+    atexit.register(lambda: maybe_backup_database(force=True))
+    _start_weekly_wa_sync_loop()
+    _start_outbox_retry_loop()
+except Exception as exc:
+    print("[Николь] Безопасный старт с предупреждением:", repr(exc))
+
 if not (DB_PATH.startswith("/var/data/") or os.getenv("DB_PATH")):
     print("[Николь] ВНИМАНИЕ: DB_PATH не настроен на диск Render. Локальная БД может исчезнуть при пересоздании сервиса.")
 
