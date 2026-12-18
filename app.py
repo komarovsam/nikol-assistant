@@ -212,6 +212,7 @@ def init_db():
             "wa_delegated_chats": "[]",
             "legacy_wa_autoreply": "1",
             "wa_facts_only_reports": "1",
+            "wa_notify_all_incoming": "1",
             "wa_last_weekly_sync": "",
         }
         for key, value in defaults.items():
@@ -251,6 +252,25 @@ def log_message(platform, chat_id, sender_name, direction, text):
             INSERT INTO messages(platform,chat_id,sender_name,direction,text,created_at)
             VALUES(?,?,?,?,?,?)
         """, (platform, str(chat_id), sender_name or "", direction, (text or "")[:12000], now_iso()))
+
+
+def has_prior_wa_incoming(chat_id):
+    cid = normalize_wa_chat_id(chat_id)
+    if not cid:
+        return False
+    with db() as conn:
+        if cid.endswith("@c.us"):
+            phone = cid.split("@")[0]
+            row = conn.execute(
+                "SELECT 1 FROM messages WHERE platform='whatsapp' AND direction='in' AND (chat_id=? OR chat_id LIKE ?) LIMIT 1",
+                (cid, f"{phone}@%"),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM messages WHERE platform='whatsapp' AND direction='in' AND chat_id=? LIMIT 1",
+                (cid,),
+            ).fetchone()
+    return row is not None
 
 
 def log_owner_command(chat_id, command_text):
@@ -1402,6 +1422,7 @@ def handle_command(chat_id, text):
                      f"Активных поручений: {active_tasks_count}\n"
                      f"Разрешённых WA-чатов: {len(get_wa_delegated_chats())}\n"
                      f"Автоответ в делегированных WA: {'вкл' if get_setting('legacy_wa_autoreply','1')=='1' else 'выкл'}\n"
+                     f"Оповещение о всех входящих WA: {'вкл' if get_setting('wa_notify_all_incoming','1')=='1' else 'выкл'}\n"
                      f"Режим отчётов (только факты): {'вкл' if get_setting('wa_facts_only_reports','1')=='1' else 'выкл'}\n"
                      f"Последняя синхронизация WA: {last_sync}\n"
                      f"Стиль TG: {get_setting('tg_style')}\n"
@@ -1572,12 +1593,14 @@ def _process_whatsapp_payload(payload):
         text = f"[{mtype or 'сообщение'}]"
 
     label = contact_label(cid, display_name)
+    is_first_time = not has_prior_wa_incoming(cid)
     log_message("whatsapp", cid, label, "in", text)
 
     active_task = get_active_wa_task(cid)
     delegated = is_wa_chat_delegated(cid)
     legacy_autoreply = get_setting("legacy_wa_autoreply", "1") == "1"
-    print(f"[WA webhook] cid={cid} delegated={delegated} active_task={active_task['id'] if active_task else None} legacy={legacy_autoreply}")
+    notify_all = get_setting("wa_notify_all_incoming", "1") == "1"
+    print(f"[WA webhook] cid={cid} first={is_first_time} delegated={delegated} active_task={active_task['id'] if active_task else None} legacy={legacy_autoreply}")
 
     if delegated and (active_task or legacy_autoreply):
         with typing_heartbeat("whatsapp", cid):
@@ -1609,9 +1632,16 @@ def _process_whatsapp_payload(payload):
                     pause_wa_task(active_task["id"])
                 notify_owner(f"🙋 {label} в WhatsApp задал вопрос, нужно твоё решение:\n{question}\n\nНапиши мне, что ответить.")
     else:
-        summary = summarize_wa(cid, label, text)
-        if summary:
-            notify_owner(summary)
+        if notify_all or is_first_time:
+            prefix = "🆕 Первое сообщение в WhatsApp" if is_first_time else "📥 Сообщение в WhatsApp"
+            notify_owner(
+                f"{prefix} от {label} ({cid}):\n{text}\n\n"
+                f"Дай поручение, если нужно ответить (например: «Поручение {cid}: ...»)."
+            )
+        else:
+            summary = summarize_wa(cid, label, text)
+            if summary:
+                notify_owner(summary)
 
 
 @app.post("/telegram-webhook")
@@ -1653,6 +1683,15 @@ def run_polling():
 init_db()
 maybe_backup_database(force=True)
 _start_weekly_wa_sync_loop()
+if not (DB_PATH.startswith("/var/data/") or os.getenv("DB_PATH")):
+    print("[Николь] ВНИМАНИЕ: DB_PATH не настроен на диск Render. Локальная БД может исчезнуть при пересоздании сервиса.")
+
+if __name__ == "__main__":
+    if LOCAL_POLLING:
+        run_polling()
+    else:
+        port = int(os.getenv("PORT", "10000"))
+        app.run(host="0.0.0.0", port=port)
 if not (DB_PATH.startswith("/var/data/") or os.getenv("DB_PATH")):
     print("[Николь] ВНИМАНИЕ: DB_PATH не настроен на диск Render. Локальная БД может исчезнуть при пересоздании сервиса.")
 
