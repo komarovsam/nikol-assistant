@@ -14,7 +14,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_ALLOWED_USER_ID = os.getenv("TELEGRAM_ALLOWED_USER_ID", "").strip()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1").strip()
 OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1").strip()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -24,6 +24,26 @@ GREEN_API_ID_INSTANCE = os.getenv("GREEN_API_ID_INSTANCE", "").strip()
 GREEN_API_TOKEN_INSTANCE = os.getenv("GREEN_API_TOKEN_INSTANCE", "").strip()
 
 DB_PATH = os.getenv("DB_PATH", "nikol_assistant.db").strip()
+
+
+def normalize_phone(phone):
+    digits = re.sub(r"\D", "", str(phone or ""))
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return digits
+
+
+def normalize_wa_chat_id(chat_id):
+    raw = str(chat_id or "").strip()
+    if not raw:
+        return ""
+    if "@g.us" in raw:
+        return raw
+    if "@c.us" in raw:
+        phone = normalize_phone(raw.split("@")[0])
+        return f"{phone}@c.us" if phone else ""
+    phone = normalize_phone(raw)
+    return f"{phone}@c.us" if phone else ""
 
 
 def init_db():
@@ -151,17 +171,15 @@ def get_all_knowledge():
 
 
 def upsert_contact(name, phone, chat_id="", role_note="", tg_user_id="", tg_username="", source="wa"):
-    clean_phone = re.sub(r"\D", "", str(phone or ""))
-    if len(clean_phone) == 11 and clean_phone.startswith("8"):
-        clean_phone = "7" + clean_phone[1:]
-    clean_chat_id = str(chat_id or "").strip()
+    clean_phone = normalize_phone(phone)
+    clean_chat_id = normalize_wa_chat_id(chat_id)
     clean_tg_id = str(tg_user_id or "").strip()
     clean_tg_user = re.sub(r"^@", "", str(tg_username or "").strip())
 
     if not clean_chat_id and clean_phone:
         clean_chat_id = f"{clean_phone}@c.us"
     if not clean_phone and "@c.us" in clean_chat_id:
-        clean_phone = re.sub(r"\D", "", clean_chat_id.split("@")[0])
+        clean_phone = normalize_phone(clean_chat_id.split("@")[0])
 
     if not clean_phone and not clean_chat_id and not clean_tg_id and not clean_tg_user:
         return False
@@ -169,23 +187,24 @@ def upsert_contact(name, phone, chat_id="", role_note="", tg_user_id="", tg_user
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     alt_phone = ("8" + clean_phone[1:]) if (len(clean_phone) == 11 and clean_phone.startswith("7")) else clean_phone
+    alt_chat_id = f"{alt_phone}@c.us" if alt_phone else ""
     cur.execute(
         """
         SELECT id, name, phone, chat_id, tg_user_id, tg_username, source, role_note
         FROM contacts
         WHERE (phone != '' AND (phone = ? OR phone = ?))
-           OR (chat_id != '' AND chat_id = ?)
+           OR (chat_id != '' AND (chat_id = ? OR chat_id = ?))
            OR (tg_user_id != '' AND tg_user_id = ?)
            OR (tg_username != '' AND LOWER(tg_username) = LOWER(?))
         """,
-        (clean_phone, alt_phone, clean_chat_id, clean_tg_id, clean_tg_user),
+        (clean_phone, alt_phone, clean_chat_id, alt_chat_id, clean_tg_id, clean_tg_user),
     )
     existing = cur.fetchone()
 
     if existing:
         new_name = (name or existing[1] or clean_phone or clean_tg_user or clean_tg_id).strip()
-        new_phone = clean_phone or existing[2] or ""
-        new_chat_id = clean_chat_id or existing[3] or ""
+        new_phone = clean_phone or normalize_phone(existing[2]) or ""
+        new_chat_id = clean_chat_id or normalize_wa_chat_id(existing[3]) or ""
         new_tg_id = clean_tg_id or existing[4] or ""
         new_tg_user = clean_tg_user or existing[5] or ""
         new_source = existing[6] or source
@@ -348,6 +367,7 @@ def build_system_instruction():
 - Ты умеешь самообучаться в каждом диалоге: если {user_name} сообщает новые факты о себе, привычки, предпочтения, правила работы, договоренности, роли людей или контакты (в WhatsApp и Telegram) — обязательно сохраняй их через теги [LEARN: ...] и [SAVE_CONTACT: ...].
 - Не упоминай вслух теги или процесс «записи в базу», если тебя прямо не спросили.
 - У тебя есть доступ к единой базе контактов WhatsApp и Telegram. Всегда сверяйся с ней, когда {user_name} просит найти человека или отправить сообщение.
+- В номерах WhatsApp для РФ/РК всегда используй формат 7XXXXXXXXXX@c.us (не 8XXXXXXXXXX).
 
 ЖЁСТКИЕ ПРАВИЛА БЕЗОПАСНОСТИ ДЛЯ WHATSAPP:
 1. НИКОГДА не отвечай на входящие сообщения в WhatsApp сама и по собственной инициативе.
@@ -364,7 +384,7 @@ def build_system_instruction():
 
 Специальные теги, которые можно добавлять в самом конце ответа (система обработает их автоматически):
 1. Отправка личного сообщения в WhatsApp ТОЛЬКО по прямому разрешению {user_name}:
-   [SEND_WA: {{"chat_id": "77001234567@c.us", "text": "текст сообщения"}}]
+   [SEND_WA: {{"chat_id": "77058882509@c.us", "text": "текст сообщения"}}]
    Никогда не используй этот тег для групп (@g.us) и без явного разрешения {user_name}.
 2. Генерация картинки:
    [GEN_IMAGE: подробное описание картинки на русском или английском]
@@ -373,7 +393,7 @@ def build_system_instruction():
 4. Чтение и анализ групп WhatsApp (только для отчёта в Telegram, без отправки в группы):
    [READ_WA_GROUPS]
 5. Сохранение/обновление контакта (WhatsApp и/или Telegram):
-   [SAVE_CONTACT: {{"name": "Имя", "phone": "77001234567", "tg_username": "username", "tg_user_id": "", "source": "tg", "role_note": "роль или связь"}}]
+   [SAVE_CONTACT: {{"name": "Имя", "phone": "77058882509", "tg_username": "username", "tg_user_id": "", "source": "tg", "role_note": "роль или связь"}}]
 6. Самообучение (сохранение нового факта, правила или предпочтения в долгую память):
    [LEARN: краткий чёткий факт или правило]
 
@@ -452,22 +472,21 @@ def wa_is_configured():
 def wa_send_message(chat_id, text, allow_group=False):
     if not wa_is_configured():
         return False, "Green-API не настроен."
-    chat_id = (chat_id or "").strip()
-    if not chat_id:
+    raw_chat_id = (chat_id or "").strip()
+    if not raw_chat_id:
         return False, "Не указан chat_id."
-    if "@g.us" in chat_id and not allow_group:
+    if "@g.us" in raw_chat_id and not allow_group:
         return False, "Отправка в группы WhatsApp жёстко запрещена."
-    if "@c.us" not in chat_id:
-        digits = re.sub(r"\D", "", chat_id)
-        if not digits:
-            return False, "Некорректный номер получателя."
-        chat_id = f"{digits}@c.us"
+
+    normalized_id = normalize_wa_chat_id(raw_chat_id)
+    if not normalized_id:
+        return False, "Некорректный номер получателя."
 
     try:
-        r = requests.post(green_url("sendMessage"), json={"chatId": chat_id, "message": text}, timeout=30)
+        r = requests.post(green_url("sendMessage"), json={"chatId": normalized_id, "message": text}, timeout=30)
         if r.status_code == 200:
-            log_message("whatsapp", chat_id, "Николь", "out", text)
-            return True, f"Отправлено в WhatsApp ({chat_id})."
+            log_message("whatsapp", normalized_id, "Николь", "out", text)
+            return True, f"Отправлено в WhatsApp ({normalized_id})."
         return False, f"Ошибка Green-API: {r.status_code} {r.text}"
     except Exception as e:
         return False, f"Ошибка отправки WA: {e}"
@@ -495,6 +514,19 @@ def wa_get_chat_history(chat_id, count=15):
     except Exception as e:
         print(f"[WA getChatHistory error] {e}")
     return []
+
+
+def wa_get_contact_info(chat_id):
+    normalized_id = normalize_wa_chat_id(chat_id)
+    if not wa_is_configured() or not normalized_id:
+        return {}
+    try:
+        r = requests.post(green_url("getContactInfo"), json={"chatId": normalized_id}, timeout=20)
+        if r.status_code == 200 and isinstance(r.json(), dict):
+            return r.json()
+    except Exception as e:
+        print(f"[WA getContactInfo error] {e}")
+    return {}
 
 
 def sync_wa_contacts(limit=200):
@@ -587,6 +619,16 @@ def openai_generate_image(prompt):
         except Exception as e:
             print(f"[OpenAI image exception {model_name}] {e}")
     return None
+
+
+def openai_generate_document_bytes(title, content_text, fmt="txt"):
+    fmt = (fmt or "txt").lower().strip()
+    safe_title = re.sub(r"[^\w\-. ]+", "_", (title or "document").strip())[:60] or "document"
+    if fmt == "md":
+        return f"# {title}\n\n{content_text}\n".encode("utf-8"), f"{safe_title}.md", "text/markdown"
+    if fmt == "csv":
+        return (content_text or "").encode("utf-8"), f"{safe_title}.csv", "text/csv"
+    return f"{title}\n{'=' * len(title)}\n\n{content_text}\n".encode("utf-8"), f"{safe_title}.txt", "text/plain"
 
 
 def ask_ai(user_prompt, image_b64=""):
@@ -704,6 +746,31 @@ def process_generated_tags(raw_text, tg_chat_id):
         else:
             tg_send_text(tg_chat_id, "Не удалось сгенерировать картинку.")
     text = re.sub(r"\[GEN_IMAGE:\s*.+?\s*\]", "", text, flags=re.DOTALL).strip()
+
+    # 4.1 Генерация и отправка документа в Telegram
+    for m in re.finditer(r"\[GEN_DOC:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
+        try:
+            obj = json.loads(m.group(1))
+            doc_title = (obj.get("title") or "Документ").strip()
+            doc_fmt = (obj.get("format") or "txt").strip()
+            doc_body = (obj.get("content") or "").strip()
+            doc_bytes, doc_filename, doc_mime = openai_generate_document_bytes(doc_title, doc_body, fmt=doc_fmt)
+            with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                tmp.write(doc_bytes)
+                tmp_path = tmp.name
+            try:
+                with open(tmp_path, "rb") as f:
+                    tg_api(
+                        "sendDocument",
+                        data={"chat_id": str(tg_chat_id), "caption": f"📄 {doc_filename}"},
+                        files={"document": (doc_filename, f, doc_mime)},
+                    )
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+        except Exception as e:
+            tg_send_text(tg_chat_id, f"⚠️ Ошибка создания документа: {e}")
+    text = re.sub(r"\[GEN_DOC:\s*\{.*?\}\s*\]", "", text, flags=re.DOTALL).strip()
 
     # 5. Отправка личного сообщения в WhatsApp ТОЛЬКО по команде из TG
     for m in re.finditer(r"\[SEND_WA:\s*(\{.*?\})\s*\]", text, flags=re.DOTALL):
@@ -912,7 +979,12 @@ def whatsapp_webhook():
     sender_data = data.get("senderData") or {}
     msg_data = data.get("messageData") or {}
     chat_id = (sender_data.get("chatId") or "").strip()
-    sender_name = (sender_data.get("senderName") or sender_data.get("sender") or chat_id).strip()
+    sender_name = (
+        sender_data.get("senderName")
+        or sender_data.get("senderContactName")
+        or sender_data.get("sender")
+        or chat_id
+    ).strip()
     is_group = "@g.us" in chat_id
 
     text_msg = ""
@@ -921,23 +993,45 @@ def whatsapp_webhook():
         text_msg = (msg_data.get("textMessageData") or {}).get("textMessage", "")
     elif msg_type == "extendedTextMessage":
         text_msg = (msg_data.get("extendedTextMessageData") or {}).get("text", "")
+    elif msg_type == "contactMessage":
+        c_data = msg_data.get("contactMessageData") or {}
+        c_name = (c_data.get("displayName") or c_data.get("name") or "Контакт").strip()
+        c_phone = (c_data.get("phoneNumber") or c_data.get("waId") or "").strip()
+        if c_phone or c_name:
+            upsert_contact(c_name, c_phone, role_note="карточка из WA", source="wa_card")
+        text_msg = f"[Карточка контакта: {c_name} {c_phone}]"
     else:
         text_msg = f"[{msg_type or 'медиа'}]"
 
     if not is_group and "@c.us" in chat_id:
-        phone = chat_id.split("@")[0]
-        upsert_contact(sender_name, phone, chat_id=chat_id, source="wa")
-        log_message("whatsapp", chat_id, sender_name, "in", text_msg)
+        phone = normalize_phone(chat_id.split("@")[0])
+        card_info = wa_get_contact_info(chat_id)
+        card_name = (
+            card_info.get("name")
+            or card_info.get("contactName")
+            or card_info.get("pushName")
+            or sender_name
+            or phone
+        ).strip()
+        card_role = (card_info.get("businessName") or card_info.get("about") or "").strip()
+        upsert_contact(card_name, phone, chat_id=chat_id, role_note=card_role, source="wa")
+        log_message("whatsapp", chat_id, card_name, "in", text_msg)
 
         # Доклад в Telegram (без автоответа в WhatsApp!)
         if TELEGRAM_ALLOWED_USER_ID:
+            extra_info = f" ({card_role})" if card_role else ""
             tg_send_text(
                 TELEGRAM_ALLOWED_USER_ID,
-                f"📩 Входящее WA от {sender_name} ({chat_id}):\n{text_msg}\n\n"
-                f"(Автоответ выключен. Чтобы ответить, напишите мне задание здесь.)",
+                f"📩 Входящее WA от {card_name}{extra_info} [+{phone}]:\n{text_msg}\n\n"
+                f"(Номер и имя сохранены. Автоответ выключен.)",
             )
 
     return jsonify({"status": "logged_no_autoreply"})
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
