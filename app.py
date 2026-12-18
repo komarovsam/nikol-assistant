@@ -7,6 +7,10 @@ import re
 import sqlite3
 import time
 import hmac
+import hashlib
+import shutil
+import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
@@ -34,10 +38,14 @@ GREEN_API_BASE_URL = (os.getenv("GREEN_API_BASE_URL") or "https://api.green-api.
 
 LOCAL_POLLING = (os.getenv("LOCAL_POLLING") or "0").strip() == "1"
 DB_PATH = (os.getenv("DB_PATH") or "nikol_assistant.db").strip()
+DB_BACKUP_DIR = (os.getenv("DB_BACKUP_DIR") or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "nikol_backups")).strip()
+DB_BACKUP_INTERVAL = max(60, int(os.getenv("DB_BACKUP_INTERVAL", "300")))
+_last_db_backup = 0.0
 TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
 WHATSAPP_WEBHOOK_SECRET = (os.getenv("WHATSAPP_WEBHOOK_SECRET") or "").strip()
 MAX_HISTORY = max(4, min(int(os.getenv("MAX_HISTORY", "20")), 50))
-MAX_FILE_BYTES = max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(15 * 1024 * 1024))))
+MAX_FILE_BYTES = max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(25 * 1024 * 1024))))
+OPENAI_TRANSCRIPTION_MODEL = (os.getenv("OPENAI_TRANSCRIPTION_MODEL") or "gpt-transcribe").strip()
 
 session = requests.Session()
 session.headers.update({"User-Agent": "Nikol-Assistant/2.0"})
@@ -48,6 +56,8 @@ session.headers.update({"User-Agent": "Nikol-Assistant/2.0"})
 # =============================================================================
 @contextmanager
 def db():
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
@@ -60,6 +70,81 @@ def db():
         raise
     finally:
         conn.close()
+        maybe_backup_database()
+
+
+def maybe_backup_database(force=False):
+    """Создаёт согласованный SQLite-снимок на постоянном диске Render."""
+    global _last_db_backup
+    now = time.time()
+    if not force and now - _last_db_backup < DB_BACKUP_INTERVAL:
+        return
+    if not os.path.exists(DB_PATH):
+        return
+    try:
+        os.makedirs(DB_BACKUP_DIR, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_path = os.path.join(DB_BACKUP_DIR, f"nikol_{stamp}.sqlite3")
+        source = sqlite3.connect(DB_PATH, timeout=30)
+        target = sqlite3.connect(backup_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        # Храним последние 30 копий, чтобы резервные файлы не росли бесконечно.
+        copies = sorted((os.path.join(DB_BACKUP_DIR, name) for name in os.listdir(DB_BACKUP_DIR)
+                         if name.endswith(".sqlite3")), key=os.path.getmtime, reverse=True)
+        for old in copies[30:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        _last_db_backup = now
+        print(f"[Николь] Резервная копия БД создана: {backup_path}")
+    except Exception as exc:
+        print("[Николь] Не удалось создать резервную копию БД:", repr(exc))
+
+
+def restore_database_from_bytes(raw_bytes):
+    """Безопасно проверяет SQLite-файл и атомарно восстанавливает базу."""
+    if not raw_bytes or len(raw_bytes) > 100 * 1024 * 1024:
+        return False, "Файл пустой или превышает лимит 100 МБ."
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(parent, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix="nikol_restore_", suffix=".sqlite3", dir=parent)
+    os.close(fd)
+    try:
+        with open(temp_path, "wb") as f:
+            f.write(raw_bytes)
+        check = sqlite3.connect(temp_path, timeout=20)
+        try:
+            integrity = check.execute("PRAGMA integrity_check").fetchone()
+            tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = {"settings", "knowledge", "contacts", "messages", "wa_tasks"}
+            if not integrity or integrity[0] != "ok" or not required.issubset(tables):
+                return False, "Файл не прошёл проверку или это не резервная копия Николь."
+        finally:
+            check.close()
+        # Сохраняем текущую базу отдельно перед заменой.
+        maybe_backup_database(force=True)
+        for suffix in ("-wal", "-shm"):
+            sidecar = DB_PATH + suffix
+            if os.path.exists(sidecar):
+                os.remove(sidecar)
+        os.replace(temp_path, DB_PATH)
+        init_db()
+        maybe_backup_database(force=True)
+        return True, "Восстановление завершено. Данные из резервной копии загружены."
+    except Exception as exc:
+        print("[Database restore]", repr(exc))
+        return False, "Не удалось восстановить базу. Исходный файл не удаляй."
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 def now_iso():
@@ -100,6 +185,12 @@ def init_db():
         CREATE TABLE IF NOT EXISTS processed_updates (
             update_key TEXT PRIMARY KEY, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS command_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL DEFAULT 'telegram',
+            chat_id TEXT NOT NULL, command_text TEXT NOT NULL, response_text TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_command_history_chat ON command_history(chat_id,id);
         CREATE TABLE IF NOT EXISTS wa_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id TEXT NOT NULL,
@@ -157,6 +248,15 @@ def log_message(platform, chat_id, sender_name, direction, text):
             INSERT INTO messages(platform,chat_id,sender_name,direction,text,created_at)
             VALUES(?,?,?,?,?,?)
         """, (platform, str(chat_id), sender_name or "", direction, (text or "")[:12000], now_iso()))
+
+
+def log_owner_command(chat_id, command_text):
+    command_text = (command_text or "").strip()
+    if not command_text:
+        return
+    with db() as conn:
+        conn.execute("INSERT INTO command_history(platform,chat_id,command_text,created_at) VALUES('telegram',?,?,?)",
+                     (str(chat_id), command_text[:12000], now_iso()))
 
 
 def get_recent_messages(platform, chat_id, limit=MAX_HISTORY):
@@ -465,9 +565,48 @@ def tg_api(method, payload=None, files=None, data=None, timeout=60):
         return None
 
 
+def tg_show_typing(chat_id):
+    """Показывает владельцу в Telegram статус «печатает…»."""
+    if chat_id:
+        tg_api("sendChatAction", {"chat_id": str(chat_id), "action": "typing"}, timeout=10)
+
+
+@contextmanager
+def typing_heartbeat(platform, chat_id):
+    """Поддерживает индикатор набора во время долгой обработки модели."""
+    stop_event = threading.Event()
+
+    def pulse():
+        while not stop_event.is_set():
+            try:
+                if platform == "telegram":
+                    tg_show_typing(chat_id)
+                    wait_seconds = 4
+                else:
+                    wa_show_typing(chat_id)
+                    wait_seconds = 12
+            except Exception as exc:
+                print(f"[{platform} typing heartbeat]", repr(exc))
+                wait_seconds = 5
+            stop_event.wait(wait_seconds)
+
+    worker = threading.Thread(target=pulse, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        worker.join(timeout=1)
+
+
 def tg_send_text(chat_id, text, keyboard=False):
     if not text:
         return
+    # Сохраняем ответы Николь в журнале Telegram, включая ответы на кнопки.
+    try:
+        log_message("telegram", str(chat_id), "Николь", "out", str(text))
+    except Exception as exc:
+        print("[Telegram history]", repr(exc))
     for i in range(0, len(text), 3900):
         payload = {"chat_id": chat_id, "text": text[i:i + 3900]}
         if keyboard:
@@ -516,6 +655,7 @@ def tg_main_keyboard():
         [{"text": "📊 Сводка"}, {"text": "💬 Последние WA"}],
         [{"text": "📒 Контакты"}, {"text": "🧠 Память"}],
         [{"text": "🤝 Поручения"}],
+        [{"text": "💾 Резервная копия"}],
         [{"text": "⚙️ Настройки и Статус"}]],
         "resize_keyboard": True}
 
@@ -537,7 +677,9 @@ def wa_show_typing(chat_id):
     if not cid or cid.endswith("@g.us") or not wa_is_configured():
         return
     try:
-        session.post(green_url("sendTyping"), json={"chatId": cid, "typingTime": 7000}, timeout=8)
+        r = session.post(green_url("sendTyping"), json={"chatId": cid, "typingTime": 20000}, timeout=8)
+        if r.status_code >= 400:
+            print(f"[WA typing] Green-API {r.status_code}: {r.text[:250]}")
     except requests.RequestException as exc:
         print("[WA typing]", exc)
 
@@ -548,8 +690,8 @@ def wa_send_humanlike(chat_id, text):
     if not clean:
         return False, "Пустое сообщение."
     wa_show_typing(chat_id)
-    # 2-7 секунд: короткий ответ не должен ждать столько же, сколько длинный.
-    delay = min(7.0, max(2.0, len(clean) / 90.0))
+    # Небольшая естественная пауза; индикатор Green-API виден до 20 секунд.
+    delay = min(8.0, max(2.0, len(clean) / 110.0))
     time.sleep(delay)
     return wa_send_message(chat_id, clean)
 
@@ -696,9 +838,11 @@ def build_system_instruction(platform="telegram"):
 
 def openai_chat(platform, chat_id, user_text, image_b64=""):
     history = get_recent_messages(platform, chat_id)
+    if history and history[-1]["direction"] == "in" and history[-1]["text"] == (user_text or "[изображение/вложение]"):
+        history = history[:-1]
     content = [{"type": "input_text", "text": user_text or "Проанализируй изображение."}]
     if image_b64:
-        content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{image_b64}"})
+        content.append({"type": "input_image", "image_url": f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"})
     inputs = []
     for row in history:
         role = "assistant" if row["direction"] == "out" else "user"
@@ -713,19 +857,32 @@ def openai_chat(platform, chat_id, user_text, image_b64=""):
     return response_text(data), error
 
 
-def openai_transcribe_audio(audio_bytes, filename="voice.ogg"):
+def openai_transcribe_audio(audio_bytes, filename="voice.ogg", mime_type=""):
+    """Распознаёт аудио WhatsApp/Telegram, включая OGG, MPGA, M4A и MP3."""
     if not audio_bytes or not OPENAI_API_KEY:
         return "", "Нет аудио или ключа OpenAI."
+    if len(audio_bytes) > 25 * 1024 * 1024:
+        return "", "Аудиофайл больше допустимых 25 МБ."
+    safe_name = os.path.basename(filename or "voice.ogg").replace(" ", "_")
+    if safe_name.lower().endswith((".oga", ".opus")):
+        safe_name = os.path.splitext(safe_name)[0] + ".ogg"
+    if "." not in safe_name:
+        ext = ".mpga" if "mpeg" in (mime_type or "") or "mpga" in (mime_type or "") else ".ogg"
+        safe_name += ext
     try:
-        r = session.post("https://api.openai.com/v1/audio/transcriptions",
-                         headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-                         files={"file": (filename, audio_bytes)},
-                         data={"model": "gpt-4o-mini-transcribe"}, timeout=100)
+        r = session.post(
+            "https://api.openai.com/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            files={"file": (safe_name, audio_bytes, mime_type or "application/octet-stream")},
+            data={"model": OPENAI_TRANSCRIPTION_MODEL, "response_format": "json"},
+            timeout=120,
+        )
         if r.status_code == 200:
-            return (r.json().get("text") or "").strip(), ""
-        return "", f"Распознавание {r.status_code}: {r.text[:250]}"
+            transcript = (r.json().get("text") or "").strip()
+            return transcript, "" if transcript else "OpenAI вернул пустую расшифровку."
+        return "", f"Распознавание {r.status_code}: {r.text[:500]}"
     except requests.RequestException as exc:
-        return "", str(exc)
+        return "", f"Ошибка загрузки аудио в OpenAI: {exc}"
 
 
 def openai_synthesize_speech(text):
@@ -846,14 +1003,13 @@ def process_tags(raw, tg_chat_id, force_voice=False):
                 task_id = create_wa_task(cid, target, str(obj.get("goal") or "").strip(),
                                          str(obj.get("rules") or "").strip())
                 if task_id:
-                    opening = generate_wa_opening(str(obj.get("goal") or ""), str(obj.get("rules") or ""), target)
-                    if opening:
-                        sent, send_error = wa_send_humanlike(cid, opening)
-                        if sent:
-                            log_message("whatsapp", cid, "Николь", "out", opening)
-                        else:
-                            tg_send_text(tg_chat_id, f"Поручение создано, но первое сообщение не отправлено: {send_error}")
-                    tg_send_text(tg_chat_id, f"🤝 Поручение №{task_id} запущено. Собеседник: {target}.\nЦель: {obj.get('goal','')}\nЯ буду вести переписку и сообщу результат. Остановить можно командой: «Николь, останови поручение с {target}».")
+                    with typing_heartbeat("whatsapp", cid):
+                        opening = generate_wa_opening(str(obj.get("goal") or ""), str(obj.get("rules") or ""), target)
+                        if opening:
+                            sent, send_error = wa_send_humanlike(cid, opening)
+                            if not sent:
+                                tg_send_text(tg_chat_id, f"Поручение создано, но первое сообщение не отправлено: {send_error}")
+                    tg_send_text(tg_chat_id, f"🤝 Поручение №{task_id} запущено. Собеседник: {target}.\nЦель: {obj.get('goal','')}\n📤 Первое сообщение: {opening or 'не удалось подготовить'}\nЯ буду вести переписку и сообщать тебе каждую отправку и ответ. Остановить можно командой: «Николь, останови поручение с {target}».")
                 else:
                     tg_send_text(tg_chat_id, "Не удалось создать поручение. Проверь контакт и цель.")
             elif tag == "WA_GUIDE":
@@ -863,16 +1019,16 @@ def process_tags(raw, tg_chat_id, force_voice=False):
                     tg_send_text(tg_chat_id, "Не удалось найти чат: " + problem)
                 elif add_wa_task_guidance(cid, str(obj.get("instruction") or "")):
                     instruction = str(obj.get("instruction") or "")
-                    next_message = generate_wa_guidance_message(cid, target, instruction)
-                    if next_message:
-                        sent, send_error = wa_send_humanlike(cid, next_message)
-                        if sent:
-                            log_message("whatsapp", cid, "Николь", "out", next_message)
-                            tg_send_text(tg_chat_id, "Указание учтено. Отправила продолжение диалога в WhatsApp.")
+                    with typing_heartbeat("whatsapp", cid):
+                        next_message = generate_wa_guidance_message(cid, target, instruction)
+                        if next_message:
+                            sent, send_error = wa_send_humanlike(cid, next_message)
                         else:
-                            tg_send_text(tg_chat_id, "Указание сохранено, но сообщение не отправилось: " + send_error)
+                            sent, send_error = False, "Не удалось подготовить сообщение."
+                    if next_message and sent:
+                        tg_send_text(tg_chat_id, "📤 Указание учтено. Отправила в WhatsApp:\n" + next_message)
                     else:
-                        tg_send_text(tg_chat_id, "Указание сохранено. Не удалось подготовить сообщение, попробую продолжить после следующего ответа собеседника.")
+                        tg_send_text(tg_chat_id, "Указание сохранено, но сообщение не отправилось: " + send_error)
                 else:
                     tg_send_text(tg_chat_id, "Для этого контакта нет активного поручения.")
             elif tag == "WA_STOP":
@@ -972,6 +1128,10 @@ def handle_telegram_update(update):
         if not content:
             tg_send_text(chat_id, "Не удалось скачать файл или он слишком большой.")
             return
+        if (doc.get("file_name") or "").lower().endswith((".sqlite3", ".db")):
+            restored, message = restore_database_from_bytes(content)
+            tg_send_text(chat_id, ("✅ " if restored else "❌ ") + message, keyboard=True)
+            return
         if (doc.get("file_name") or "").lower().endswith(".vcf"):
             parsed = parse_vcf_contacts(content.decode("utf-8", errors="ignore"))
             for item in parsed:
@@ -979,13 +1139,11 @@ def handle_telegram_update(update):
                     upsert_contact(item["name"], phone, role_note=item["note"], source="vcf")
             tg_send_text(chat_id, f"Импортировано контактов: {len(parsed)}.")
             return
-        # Текстовые файлы читаются напрямую. Для PDF/DOCX/XLSX нужна установка
-        # соответствующих библиотек и отдельный обработчик; не выдаём бинарный мусор за текст.
         ext = os.path.splitext(filename or "")[1].lower()
-        if ext not in (".txt", ".md", ".csv", ".json", ".py", ".log"):
-            tg_send_text(chat_id, "Файл получен. Пока поддерживается чтение TXT, MD, CSV, JSON, PY и LOG. PDF/DOCX/XLSX добавляются отдельным модулем.")
+        preview = extract_document_text(content, filename or "document", doc.get("mime_type", ""))
+        if not preview:
+            tg_send_text(chat_id, f"Файл {filename} получен, но его формат пока не поддерживается.")
             return
-        preview = content.decode("utf-8", errors="replace")[:12000]
         text = f"Проанализируй файл {filename}.\n\nСодержимое:\n{preview}"
 
     voice = msg.get("voice") or msg.get("audio")
@@ -1006,6 +1164,28 @@ def handle_telegram_update(update):
             text = "Опиши и проанализируй это изображение."
 
     if not text and not image_b64:
+        return
+
+    # Команды и обычные сообщения владельца сохраняются до обработки,
+    # в том числе команды-кнопки с ранним выходом из функции.
+    log_owner_command(chat_id, text or "[изображение/вложение]")
+    log_message("telegram", chat_id, full_name, "in", text or "[изображение/вложение]")
+
+    if text == "💾 Резервная копия":
+        try:
+            maybe_backup_database(force=True)
+            copies = sorted((os.path.join(DB_BACKUP_DIR, name) for name in os.listdir(DB_BACKUP_DIR)
+                             if name.endswith(".sqlite3")), key=os.path.getmtime, reverse=True)
+            if not copies:
+                tg_send_text(chat_id, "Не удалось создать резервную копию. Проверь журнал Render.", keyboard=True)
+            else:
+                with open(copies[0], "rb") as backup_file:
+                    tg_send_document(chat_id, backup_file.read(), os.path.basename(copies[0]),
+                                     "Резервная копия памяти Николь: переписки, команды, знания, контакты, настройки и поручения.")
+                tg_send_text(chat_id, "Копию отправила. Сохрани этот файл отдельно от Render, например в облаке или на телефоне.", keyboard=True)
+        except Exception as exc:
+            print("[Backup export]", repr(exc))
+            tg_send_text(chat_id, "Не удалось подготовить резервную копию. Проверь журнал Render.", keyboard=True)
         return
 
     if text == "📊 Сводка":
@@ -1056,15 +1236,50 @@ def handle_telegram_update(update):
         tg_send_text(chat_id, status, keyboard=True)
         return
 
-    log_message("telegram", chat_id, full_name, "in", text)
-    reply, error = openai_chat("telegram", chat_id, text, image_b64)
-    if error:
-        tg_send_text(chat_id, error)
-        return
-    clean = process_tags(reply, chat_id, force_voice=force_voice)
-    if clean:
-        log_message("telegram", chat_id, "Николь", "out", clean)
-        tg_send_text(chat_id, clean, keyboard=False)
+    with typing_heartbeat("telegram", chat_id):
+        reply, error = openai_chat("telegram", chat_id, text, image_b64)
+        if error:
+            tg_send_text(chat_id, error)
+            return
+        clean = process_tags(reply, chat_id, force_voice=force_voice)
+        if clean:
+            tg_send_text(chat_id, clean, keyboard=False)
+
+
+# =============================================================================
+# DOCUMENT TEXT EXTRACTION
+# =============================================================================
+def extract_document_text(raw_bytes, filename, mime_type=""):
+    """Извлекает текст из распространённых документов. Библиотеки указаны в requirements.txt."""
+    name = os.path.basename(filename or "document").lower()
+    ext = os.path.splitext(name)[1]
+    try:
+        if ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            return "\n".join((page.extract_text() or "") for page in reader.pages)[:30000]
+        if ext == ".docx":
+            from docx import Document
+            doc = Document(io.BytesIO(raw_bytes))
+            return "\n".join(p.text for p in doc.paragraphs)[:30000]
+        if ext == ".xlsx":
+            from openpyxl import load_workbook
+            book = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+            parts = []
+            for sheet in book.worksheets:
+                parts.append(f"Лист: {sheet.title}")
+                for row in sheet.iter_rows(values_only=True):
+                    values = [str(v) for v in row if v is not None]
+                    if values:
+                        parts.append(" | ".join(values))
+            return "\n".join(parts)[:30000]
+        if ext in (".txt", ".md", ".csv", ".json", ".log", ".py", ".xml", ".html"):
+            return raw_bytes.decode("utf-8-sig", errors="replace")[:30000]
+    except ImportError as exc:
+        return f"Не установлена библиотека для чтения {ext}: {exc}. Добавь зависимости из requirements.txt и повтори отправку."
+    except Exception as exc:
+        return f"Не удалось прочитать документ {name}: {exc}"
+    return ""
 
 
 # =============================================================================
@@ -1103,14 +1318,16 @@ def summarize_wa(contact, body):
     return response_text(data) if not error else f"💬 {contact}: {body[:180]}"
 
 
-def ask_wa_delegated_reply(chat_id, label, body, image_b64=""):
+def ask_wa_delegated_reply(chat_id, label, body, image_b64="", image_mime="image/jpeg"):
     task = get_active_wa_task(chat_id)
     history = get_recent_messages("whatsapp", chat_id, 16)
+    if history and history[-1]["direction"] == "in" and history[-1]["text"] == body:
+        history = history[:-1]
     context = [{"role": "assistant" if r["direction"] == "out" else "user",
                 "content": r["text"]} for r in history]
     user_content = [{"type": "input_text", "text": f"Собеседник: {label}\nНовое сообщение:\n{body}"}]
     if image_b64:
-        user_content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{image_b64}"})
+        user_content.append({"type": "input_image", "image_url": f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"})
     context.append({"role": "user", "content": user_content if image_b64 else body})
     data, error = openai_request({
         "model": OPENAI_MODEL,
@@ -1190,36 +1407,65 @@ def whatsapp_webhook():
     if sender.get("sender") == "me" or sender.get("fromMe") is True:
         return jsonify({"status": "outgoing_ignored"})
 
-    message_id = data.get("idMessage") or data.get("idMessage") or ""
-    if not mark_update_once("wa:" + str(message_id)) if message_id else False:
+    message_id = data.get("idMessage") or ""
+    dedupe_key = "wa:" + str(message_id) if message_id else "wa:hash:" + hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    if not mark_update_once(dedupe_key):
         return jsonify({"status": "duplicate"})
 
     label = (sender.get("senderName") or sender.get("senderContactName") or chat_id).strip()
     msg_type = msg_data.get("typeMessage", "")
-    body, image_b64 = "", ""
+    body, image_b64, image_mime = "", "", "image/jpeg"
     if msg_type == "textMessage":
         body = (msg_data.get("textMessageData") or {}).get("textMessage", "")
     elif msg_type == "extendedTextMessage":
         body = (msg_data.get("extendedTextMessageData") or {}).get("text", "")
-    elif msg_type in ("voiceMessage", "audioMessage", "imageMessage"):
+    elif msg_type in ("voiceMessage", "audioMessage", "imageMessage", "documentMessage"):
         file_info = msg_data.get("fileMessageData") or {}
         url = file_info.get("downloadUrl", "")
-        filename = file_info.get("fileName") or "voice.ogg"
+        filename = file_info.get("fileName") or ("voice.mpga" if msg_type in ("voiceMessage", "audioMessage") else "attachment")
+        mime_type = file_info.get("mimeType") or "application/octet-stream"
         raw_file = b""
         if url:
             try:
-                rr = session.get(url, timeout=70)
-                if rr.status_code == 200 and len(rr.content) <= MAX_FILE_BYTES:
-                    raw_file = rr.content
+                rr = session.get(url, timeout=90, stream=True)
+                if rr.status_code == 200:
+                    chunks, total = [], 0
+                    for chunk in rr.iter_content(1024 * 256):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_FILE_BYTES:
+                            chunks = []
+                            break
+                        chunks.append(chunk)
+                    raw_file = b"".join(chunks)
+                else:
+                    print(f"[WA media download] HTTP {rr.status_code}: {rr.text[:250]}")
             except requests.RequestException as exc:
-                print("[WA media]", exc)
+                print("[WA media download]", repr(exc))
         if msg_type == "imageMessage":
+            image_mime = mime_type if mime_type.startswith("image/") else "image/jpeg"
             if raw_file:
                 image_b64 = base64.b64encode(raw_file).decode("ascii")
             body = (file_info.get("caption") or "Проанализируй изображение.").strip()
+            if not raw_file:
+                body += " [Изображение не удалось скачать: проверь incomingWebhook в Green-API.]"
+        elif msg_type in ("voiceMessage", "audioMessage"):
+            if raw_file:
+                body, transcription_error = openai_transcribe_audio(raw_file, filename, mime_type)
+                if not body:
+                    body = f"[ГОЛОСОВОЕ НЕ РАСПОЗНАНО: {transcription_error}]"
+                    print("[WA transcription]", transcription_error)
+            else:
+                body = "[ГОЛОСОВОЕ НЕ РАСПОЗНАНО: Green-API не передал файл. Проверь получение входящих файлов и incomingWebhook.]"
         else:
-            body, _ = openai_transcribe_audio(raw_file, filename)
-            body = body or "[голосовое сообщение, не удалось распознать]"
+            extracted = extract_document_text(raw_file, filename, mime_type) if raw_file else ""
+            if extracted:
+                body = f"Собеседник отправил документ {filename}. Содержимое:\n{extracted}"
+            else:
+                body = (f"[ПОЛУЧЕН ДОКУМЕНТ: {filename}; тип: {mime_type}; размер: {len(raw_file)} байт. "
+                        "Не удалось извлечь текст. Попроси отправить PDF/DOCX/XLSX или текстовую версию.] ")
+            body += (file_info.get("caption") or "")
     elif msg_type == "contactMessage":
         c = msg_data.get("contactMessageData") or {}
         cname = c.get("displayName") or c.get("name") or "Контакт"
@@ -1240,35 +1486,40 @@ def whatsapp_webhook():
 
     active_task = get_active_wa_task(cid)
     if cid in get_wa_delegated_chats() and (active_task or get_setting("legacy_wa_autoreply", "0") == "1"):
-        answer, image, document = ask_wa_delegated_reply(cid, label, body, image_b64)
-        task_result = ""
-        task_owner_question = ""
-        if answer:
-            answer, task_result = extract_tag(answer, "TASK_RESULT")
-            answer, task_owner_question = extract_tag(answer, "TASK_NEEDS_OWNER")
-            if answer.strip():
-                ok, send_error = wa_send_humanlike(cid, answer)
-                if ok:
-                    log_message("whatsapp", cid, "Николь", "out", answer)
+        with typing_heartbeat("telegram", TELEGRAM_ALLOWED_USER_ID), typing_heartbeat("whatsapp", cid):
+            answer, image, document = ask_wa_delegated_reply(cid, label, body, image_b64, image_mime)
+            task_result = ""
+            task_owner_question = ""
+            if answer:
+                answer, task_result = extract_tag(answer, "TASK_RESULT")
+                answer, task_owner_question = extract_tag(answer, "TASK_NEEDS_OWNER")
+                if answer.strip():
+                    ok, send_error = wa_send_humanlike(cid, answer)
+                    if ok:
+                        if TELEGRAM_ALLOWED_USER_ID:
+                            tg_send_text(TELEGRAM_ALLOWED_USER_ID,
+                                         f"📤 Николь отправила {label} в WhatsApp:\n{answer}")
+                    else:
+                        print("[WA delegated send]", send_error)
+                        if TELEGRAM_ALLOWED_USER_ID:
+                            tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❌ Не удалось отправить сообщение {label}: {send_error}")
+            if image:
+                wa_send_file(cid, image, "image.png", "Готово.")
+            if document:
+                doc_bytes, doc_name, _ = document
+                wa_send_file(cid, doc_bytes, doc_name, "Готово.")
+            if TELEGRAM_ALLOWED_USER_ID:
+                if task_result and active_task:
+                    finish_wa_task(active_task["id"], str(task_result))
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"✅ Поручение №{active_task['id']} завершено.\nКонтакт: {label}\nИтог: {task_result}")
+                elif task_owner_question:
+                    if active_task:
+                        pause_wa_task(active_task["id"])
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❓ Николь нужна твоя помощь в диалоге с {label}:\n{task_owner_question}\nОтветь мне в Telegram, я продолжу после твоего указания.")
+                elif active_task:
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"📥 {label} написал(а) в WhatsApp:\n{body[:1200]}\n\n🤝 Поручение №{active_task['id']} продолжается.")
                 else:
-                    print("[WA delegated send]", send_error)
-        if image:
-            wa_send_file(cid, image, "image.png", "Готово.")
-        if document:
-            doc_bytes, doc_name, _ = document
-            wa_send_file(cid, doc_bytes, doc_name, "Готово.")
-        if TELEGRAM_ALLOWED_USER_ID:
-            if task_result and active_task:
-                finish_wa_task(active_task["id"], str(task_result))
-                tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"✅ Поручение №{active_task['id']} завершено.\nКонтакт: {label}\nИтог: {task_result}")
-            elif task_owner_question:
-                if active_task:
-                    pause_wa_task(active_task["id"])
-                tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"❓ Николь нужна твоя помощь в диалоге с {label}:\n{task_owner_question}\nОтветь мне в Telegram, я продолжу после твоего указания.")
-            elif active_task:
-                tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"💬 Продолжаю поручение №{active_task['id']} с {label}.\nПоследнее сообщение: {body[:500]}")
-            else:
-                tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"🤝 Николь ответила в разрешённом чате WhatsApp ({label}).")
+                    tg_send_text(TELEGRAM_ALLOWED_USER_ID, f"🤝 Николь ответила в разрешённом чате WhatsApp ({label}).")
         return jsonify({"status": "delegated"})
 
     if TELEGRAM_ALLOWED_USER_ID:
@@ -1299,6 +1550,9 @@ def run_polling():
 
 
 init_db()
+maybe_backup_database(force=True)
+if not (DB_PATH.startswith("/var/data/") or os.getenv("DB_PATH")):
+    print("[Николь] ВНИМАНИЕ: DB_PATH не настроен на диск Render. Локальная БД может исчезнуть при пересоздании сервиса.")
 
 if __name__ == "__main__":
     if LOCAL_POLLING:
