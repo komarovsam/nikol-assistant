@@ -249,9 +249,9 @@ def init_db():
             "wa_delegated_chats": "[]",
             "legacy_wa_autoreply": "1",
             "wa_facts_only_reports": "1",
-            "wa_notify_all_incoming": "0",
-            "wa_mirror_delegated_to_tg": "0",
+            "tg_mirror_delegated_to_tg": "0",
             "wa_last_weekly_sync": "",
+            "tg_voice_no_text_dup": "1",
         }
         for key, value in defaults.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
@@ -1718,6 +1718,27 @@ def handle_command(chat_id, text):
         res = wa_sync_contacts_and_messages(minutes=10080, force=True)
         tg_send_text(chat_id, f"Синхронизация WA: контактов {res.get('contacts', 0)}, сообщений {res.get('messages', 0)}.")
         return True
+    if low.startswith("/learn "):
+        fact = cmd[7:].strip()
+        if fact and add_knowledge(fact):
+            tg_send_text(chat_id, f"🧠 Запомнила правило/факт: {fact}", keyboard=True)
+        else:
+            tg_send_text(chat_id, "Уже есть в памяти или пустой текст.", keyboard=True)
+        return True
+    if low.startswith("/forget "):
+        n = remove_knowledge_by_query(cmd[8:].strip())
+        tg_send_text(chat_id, f"🗑️ Удалено из памяти: {n}", keyboard=True)
+        return True
+    if low == "/rules":
+        rows = get_all_knowledge(50)
+        lines = [f"#{r['id']}: {r['fact']}" for r in rows]
+        tg_send_text(chat_id, "📜 Правила и память Николь:\n" + ("\n".join(lines) or "Пусто."), keyboard=True)
+        return True
+    if low in ("/voice_dup_on", "/voice_dup_off"):
+        val = "1" if low == "/voice_dup_on" else "0"
+        set_setting("tg_voice_no_text_dup", val)
+        tg_send_text(chat_id, f"Дублирование голосовых текстом: {'вкл' if val == '1' else 'выкл'}.", keyboard=True)
+        return True
     return False
 
 
@@ -1819,6 +1840,13 @@ def process_telegram_update(update):
     log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
     if text:
         log_owner_command(chat_id, text)
+        # Мягкое обучение в Telegram без правки кода на Render
+        m_learn = re.match(r"^(?:обучаю|правило|запомни как правило|запомни что)\s*[:\-]?\s*(.+)$", text.strip(), re.I | re.S)
+        if m_learn:
+            fact = m_learn.group(1).strip()
+            if fact and add_knowledge(fact):
+                tg_send_text(chat_id, f"🧠 Приняла в обучение: {fact}", keyboard=True)
+                return
         if _handle_owner_delegation_intent(chat_id, text):
             return
 
@@ -1828,30 +1856,23 @@ def process_telegram_update(update):
             tg_send_text(chat_id, err)
             return
         final = process_tags(chat_id, reply, original_owner_text=text)
-        tg_send_text(chat_id, final, keyboard=True)
         if voice_input:
-            ogg = openai_tts(re.sub(r"\[[^\]]+\]", "", final).strip())
+            spoken = re.sub(r"\[[^\]]+\]", "", final).strip()
+            ogg = openai_tts(spoken) if spoken else b""
+            no_dup = get_setting("tg_voice_no_text_dup", "1") == "1"
             if ogg:
                 tg_send_voice(chat_id, ogg)
-
-
-def verify_webhook_secret(expected):
-    if not expected:
-        return True
-    provided = (request.headers.get("X-Webhook-Secret")
-                or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-                or request.args.get("secret", ""))
-    return hmac.compare_digest(provided, expected)
-
-
-def _process_whatsapp_payload(payload):
-    if not isinstance(payload, dict):
-        return
-    event_type = (payload.get("typeWebhook") or "").strip()
-    if event_type not in ("incomingMessageReceived", "editedMessage"):
-        return
-    msg_id = str(payload.get("idMessage") or "")
-    ts = str(payload.get("timestamp") or "")
+                if not no_dup:
+                    tg_send_text(chat_id, final, keyboard=True)
+                else:
+                    try:
+                        log_message("telegram", str(chat_id), "Николь", "out", str(final))
+                    except Exception:
+                        pass
+            else:
+                tg_send_text(chat_id, final, keyboard=True)
+        else:
+            tg_send_text(chat_id, final, keyboard=True)
     dedupe_key = f"wa:{event_type}:{msg_id}:{ts}" if event_type == "editedMessage" else f"wa:{msg_id}"
     if msg_id and not mark_update_once(dedupe_key):
         return
