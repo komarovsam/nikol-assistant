@@ -342,10 +342,11 @@ def build_system_instruction():
     contacts_text = build_contacts_and_roles_context()
 
     return f"""Ты — {assistant_name}, персональный ИИ-ассистент и помощница пользователя по имени {user_name}.
-Твоя задача: помогать {user_name} в Telegram (отвечать на вопросы, вести самообучающуюся память и правила, вести учёт финансов, искать информацию, генерировать картинки, докладывать о входящих личных сообщениях WhatsApp и отправлять сообщения в личные чаты WhatsApp ТОЛЬКО по прямому разрешению/команде {user_name} из Telegram).
+Общайся как живой, умный, естественный человек — без канцелярита, без отчётов о том, как ты услышала голосовое, и без фраз «Распознано» или «Технический сбой». Просто сразу отвечай по делу и выполняй задачи.
 
 САМООБУЧЕНИЕ И КОНТАКТЫ:
-- Ты умеешь самообучаться: если {user_name} сообщает новые факты о себе, предпочтения, правила работы, договоренности, роли людей или контакты (в WhatsApp и Telegram) — обязательно сохраняй их через теги [LEARN: ...] и [SAVE_CONTACT: ...].
+- Ты умеешь самообучаться в каждом диалоге: если {user_name} сообщает новые факты о себе, привычки, предпочтения, правила работы, договоренности, роли людей или контакты (в WhatsApp и Telegram) — обязательно сохраняй их через теги [LEARN: ...] и [SAVE_CONTACT: ...].
+- Не упоминай вслух теги или процесс «записи в базу», если тебя прямо не спросили.
 - У тебя есть доступ к единой базе контактов WhatsApp и Telegram. Всегда сверяйся с ней, когда {user_name} просит найти человека или отправить сообщение.
 
 ЖЁСТКИЕ ПРАВИЛА БЕЗОПАСНОСТИ ДЛЯ WHATSAPP:
@@ -787,9 +788,7 @@ def telegram_webhook():
         if audio_bytes:
             fname = media.get("file_name") or dl_name or ("voice.ogg" if "voice" in msg else "audio.mp3")
             user_text, tr_err = openai_transcribe_audio(audio_bytes, filename=fname)
-            if user_text:
-                tg_send_text(chat_id, f"🎙 Распознано: «{user_text}»")
-            else:
+            if not user_text:
                 tg_send_text(chat_id, f"⚠️ Не удалось распознать голосовое: {tr_err}")
         else:
             tg_send_text(chat_id, "⚠️ Не удалось скачать аудиофайл из Telegram.")
@@ -890,6 +889,12 @@ def telegram_webhook():
 
     raw_reply = ask_ai(user_text, image_b64=photo_b64)
     clean_reply = process_generated_tags(raw_reply, chat_id)
+
+    # Лёгкое авто-самообучение для явных формулировок пользователя, если модель не поставила [LEARN: ...]
+    if user_text and re.search(r"\b(запомни|учти|имейте в виду|мой график|я люблю|я не люблю|правило|всегда)\b", user_text, flags=re.IGNORECASE):
+        if len(user_text) <= 300 and not user_text.startswith("/"):
+            add_knowledge(user_text)
+
     if clean_reply:
         log_message("telegram", chat_id, "Николь", "out", clean_reply)
         tg_send_text(chat_id, clean_reply, reply_markup=main_keyboard())
@@ -933,11 +938,6 @@ def whatsapp_webhook():
             )
 
     return jsonify({"status": "logged_no_autoreply"})
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":
