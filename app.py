@@ -684,6 +684,8 @@ def upsert_contact(name, phone="", chat_id="", tg_username="", tg_user_id="",
     name = (name or "").strip()
     phone = normalize_phone(phone)
     chat_id = normalize_wa_chat_id(chat_id or phone)
+    if not phone and chat_id.endswith("@c.us"):
+        phone = normalize_phone(chat_id.split("@")[0])
     tg_username = (tg_username or "").strip().lstrip("@")
     tg_user_id = str(tg_user_id or "").strip()
     role_note = (role_note or "").strip()
@@ -742,13 +744,14 @@ def contact_label(chat_id, fallback="Контакт"):
 def contact_context():
     with db() as conn:
         rows = conn.execute("""
-            SELECT name,phone,tg_username,role_note FROM contacts
+            SELECT name,phone,chat_id,tg_username,role_note FROM contacts
             ORDER BY updated_at DESC LIMIT 80
         """).fetchall()
     return "\n".join(
         "- " + " ".join(x for x in (
             r["name"], f"[{r['role_note']}]" if r["role_note"] else "",
-            f"тел: {r['phone']}" if r["phone"] else "",
+            f"тел: +{r['phone']}" if r["phone"] else "",
+            f"WA: {r['chat_id']}" if r["chat_id"] else "",
             f"Telegram: @{r['tg_username']}" if r["tg_username"] else ""
         ) if x) for r in rows
     ) or "Контактов пока нет."
@@ -1288,6 +1291,9 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
 def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64=""):
     aliases = resolve_wa_chat_aliases(chat_id)
     task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
+    cid = normalize_wa_chat_id(chat_id)
+    phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
+    sender_ctx = f"Собеседник: {sender_name}" + (f" (номер: +{phone}, чат: {cid})" if phone else f" (чат: {cid})")
     task_block = (
         f"АКТИВНОЕ ПОРУЧЕНИЕ #{task['id']}:\n"
         f"Цель: {task['goal']}\n"
@@ -1299,7 +1305,7 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64=""):
         "Отвечай и выполняй запросы напрямую здесь, без дублирования в Telegram."
     )
     return ask_ai("whatsapp", chat_id, incoming_text, image_b64=image_b64,
-                  allow_web=True, extra_context=f"Собеседник: {sender_name}.\n{task_block}")
+                  allow_web=True, extra_context=f"{sender_ctx}.\n{task_block}")
 
 
 def summarize_wa(chat_id, sender_name, text):
@@ -1416,6 +1422,25 @@ def _owner_report_text(text):
     return text
 
 
+def _verify_wa_send_claims(text, had_wa_tag, sent_ok):
+    """Не даёт модели ложно заявить об отправке в WhatsApp без фактического вызова Green-API."""
+    t = (text or "").strip()
+    if not t or had_wa_tag:
+        return t
+    low = t.lower()
+    claim_markers = (
+        "я написала", "написала в whatsapp", "отправила в whatsapp",
+        "уже отправила", "сообщение отправлено", "поручение принято",
+    )
+    if any(k in low for k in claim_markers) and not sent_ok:
+        return (
+            t
+            + "\n\n⚠️ Проверка: тег отправки/поручения в WhatsApp не был выполнен через Green-API, "
+            + "поэтому сообщение в WhatsApp могло не уйти. Укажи номер или повтори задачу."
+        )
+    return t
+
+
 def process_wa_media_tags(wa_chat_id, text):
     """Выполняет генерацию картинок и документов непосредственно в WhatsApp."""
     notes = []
@@ -1450,6 +1475,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
         if fallback_tags:
             print(f"[WA tag fallback] Добавлен тег подстраховки: {fallback_tags[0][:160]}")
             matches = list(TAG_RE.finditer("\n".join(fallback_tags)))
+    had_wa_tag = False
+    sent_ok = False
     for m in matches:
         tag, payload = m.group(1), m.group(2).strip()
         if tag == "LEARN":
@@ -1481,6 +1508,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                                role_note=obj.get("role", ""), source="ai")
                 notes.append(f"Контакт сохранён: {obj.get('name') or obj.get('phone')}")
         elif tag == "SEND_WA":
+            had_wa_tag = True
             obj = parse_json_tag(payload) or {}
             cid, err = resolve_contact_chat(obj.get("to") or obj.get("target") or obj.get("phone") or "")
             msg = (obj.get("text") or "").strip()
@@ -1488,6 +1516,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 notes.append(f"Не отправила в WhatsApp: {err}")
             elif cid and msg:
                 ok, res = wa_send_humanlike(cid, msg)
+                if ok:
+                    sent_ok = True
                 notes.append(
                     _owner_report_text(f"Отправлено в WhatsApp ({cid}).")
                     if ok else f"Ошибка WhatsApp: {res}"
@@ -1512,6 +1542,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             else:
                 notes.append(f"Не удалось определить чат WA для «{target}» ({err or 'уточните номер'}).")
         elif tag == "WA_TASK":
+            had_wa_tag = True
             obj = parse_json_tag(payload) or {}
             target = obj.get("target") or obj.get("to") or obj.get("phone") or ""
             goal = (obj.get("goal") or obj.get("task") or "").strip()
@@ -1538,6 +1569,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     opening = response_text(data) if not error else ""
                 if opening:
                     ok, res = wa_send_humanlike(cid, opening)
+                    if ok:
+                        sent_ok = True
                     status_line = (
                         _owner_report_text(f"Отправила в WhatsApp ({label}):\n{opening}")
                         if ok else f"Ошибка отправки первого сообщения: {res}"
@@ -1550,6 +1583,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     f"Остановить можно командой: «Николь, останови поручение с {cid}»."
                 )
         elif tag == "WA_GUIDE":
+            had_wa_tag = True
             obj = parse_json_tag(payload) or {}
             target = obj.get("target") or obj.get("to") or obj.get("phone") or ""
             instruction = (obj.get("instruction") or obj.get("text") or "").strip()
@@ -1574,6 +1608,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 reply = response_text(data) if not error else ""
                 if reply:
                     ok, res = wa_send_humanlike(cid, reply)
+                    if ok:
+                        sent_ok = True
                     notes.append(
                         _owner_report_text(f"Указание учтено. Отправила в WhatsApp ({label}):\n{reply}")
                         if ok else f"Указание сохранено, но отправка не удалась: {res}"
@@ -1606,6 +1642,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 tg_send_document(tg_chat_id, body.encode("utf-8"), safe, "Готово.")
                 notes.append(f"Файл {safe} отправлен.")
     clean = TAG_RE.sub("", text or "").strip()
+    clean = _verify_wa_send_claims(clean, had_wa_tag, sent_ok)
     if notes:
         clean = (clean + "\n\n" if clean else "") + "\n".join(notes)
     return clean or "Готово."
@@ -1952,7 +1989,7 @@ def _process_whatsapp_payload(payload):
     sender_name = (sender.get("senderName") or sender.get("senderContactName") or "").strip()
     info = wa_get_contact_info(cid)
     display_name = (info.get("name") or info.get("contactName") or sender_name or phone or cid).strip()
-    upsert_contact(display_name, phone=phone, chat_id=cid, source="wa_incoming")
+    upsert_contact(display_name, phone=phone, chat_id=cid, role_note="WhatsApp", source="wa_incoming")
 
     md = payload.get("messageData") or {}
     mtype = md.get("typeMessage") or ""
@@ -2073,7 +2110,8 @@ def _process_whatsapp_payload(payload):
                 notify_owner(f"🙋 {label} в WhatsApp задал вопрос:\n{question}")
     else:
         if is_first_time:
-            notify_owner(f"🆕 Первое сообщение в WhatsApp от {label} ({cid}):\n{logged_text}")
+            phone_hint = f" (+{phone})" if phone else ""
+            notify_owner(f"🆕 Первое сообщение в WhatsApp от {label}{phone_hint} ({cid}):\n{logged_text}")
         else:
             summary = summarize_wa(cid, label, logged_text)
             if summary:
