@@ -3388,7 +3388,8 @@ def verify_webhook_secret(expected):
     if not expected:
         return not REQUIRE_WEBHOOK_SECRET
     provided = (
-        request.headers.get("X-Webhook-Secret")
+        request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+        or request.headers.get("X-Webhook-Secret")
         or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
         or request.args.get("secret", "")
     )
@@ -3872,6 +3873,7 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
 
 
 
