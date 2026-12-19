@@ -2339,6 +2339,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             'Для управления глобальным доступом WA: [WA_DELEGATE: {"target":"all или имя/номер","enable":true}]',
             'Для дополнительного указания по активному поручению: [WA_GUIDE: {"target":"имя или номер","instruction":"что уточнить"}]',
             'Для остановки поручения: [WA_STOP: {"target":"имя или номер"}]',
+            'КРИТИЧНО ДЛЯ WHATSAPP: если владелец просит написать, спросить, передать или уточнить что-то у контакта/роли (например, «напиши жене», «спроси у неё», «передай маме»), НИКОГДА не пиши текст сообщения в Telegram как обычный ответ и НЕ проси подтверждения. Сразу выводи [WA_TASK: {"target":"роль или имя/номер","goal":"суть","rules":"стиль/ограничения"}] (если нужен диалог и ответы) или [SEND_WA_NOW: {"to":"роль или имя/номер","text":"текст"}] (если разовое), а в тексте ответа в Telegram оставь только короткое подтверждение без самого сообщения.',
             'Для прямой отправки в WhatsApp без лишних подтверждений используй: [SEND_WA_NOW: {"to":"имя, роль или номер","text":"текст"}]',
             'Тег [SEND_WA: {"to":"имя или номер","text":"текст"}] используй только если владелец сам попросил черновик/проверку.',
             'Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.',
@@ -3150,6 +3151,89 @@ def _handle_owner_delegation_intent(chat_id, text):
     return True
 
 
+
+_WA_DIRECT_INTENT_RE = re.compile(
+    r"^(?:напиши|спроси|передай|уточни|позвони|напомни|черкни|отпиши|скинь|отправь)",
+    re.I,
+)
+
+
+def _extract_wa_target_from_owner_text(text):
+    t = (text or "").strip()
+    if not t:
+        return "", ""
+    low = t.lower()
+    # Explicit role/relation hints from knowledge & contacts
+    role_map = [
+        ("жене", "жена"), ("жену", "жена"), ("жена", "жена"), ("супруге", "жена"),
+        ("мужу", "муж"), ("мужа", "муж"), ("муж", "муж"),
+        ("маме", "мама"), ("маму", "мама"), ("мама", "мама"),
+        ("папе", "папа"), ("папу", "папа"), ("папа", "папа"),
+        ("сыну", "сын"), ("сына", "сын"), ("сын", "сын"),
+        ("дочке", "дочь"), ("дочери", "дочь"), ("дочь", "дочь"),
+    ]
+    for word, role in role_map:
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            cid, err = resolve_contact_chat(role)
+            if cid and cid != "all":
+                return cid, contact_label(cid, role)
+            # Search knowledge for role -> contact name/phone
+            facts = [r["fact"] for r in get_all_knowledge(150)]
+            for fact in facts:
+                if role in fact.lower():
+                    m_phone = re.search(r"(?:\+?7|8)[\s\-\()]*(?:\d[\s\-\()]*){9,10}", fact)
+                    if m_phone:
+                        cid2, _ = resolve_contact_chat(m_phone.group(0))
+                        if cid2 and cid2 != "all":
+                            return cid2, contact_label(cid2, role)
+                    for hit in lookup_contact_anywhere(role):
+                        cid3 = normalize_wa_chat_id(hit.get("chat_id") or hit.get("phone") or "")
+                        if cid3 and not cid3.endswith("@g.us"):
+                            return cid3, hit.get("name") or role
+    # Pronoun "ей / её / нему / него" -> last mentioned contacts
+    if re.search(r"\b(?:ей|её|ее|нему|его|им)\b", low):
+        mentioned = get_last_mentioned_contacts()
+        if mentioned:
+            return mentioned[0][1], mentioned[0][0]
+    return "", ""
+
+
+def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
+    raw = (owner_text or "").strip()
+    if not raw or not _WA_DIRECT_INTENT_RE.match(raw):
+        return False, ""
+    if not wa_is_configured() or not is_wa_global_enabled():
+        return False, ""
+    if any(tag in (ai_reply or "") for tag in ("[SEND_WA_NOW:", "[SEND_WA:", "[WA_TASK:", "[WA_GUIDE:")):
+        return False, ""
+    cid, label = _extract_wa_target_from_owner_text(raw)
+    if not cid:
+        return False, ""
+    # Always start/update active wa_task for "спроси / узнай / уточни" so replies are handled
+    is_question = bool(re.search(r"\b(?:спроси|узнай|уточни|проверь|поинтересуйся)\b", raw.lower()))
+    c_style = get_contact_style(cid, label) or {}
+    style_hint = ""
+    if c_style.get("salutation"):
+        style_hint += f" Обращение: {c_style['salutation']}."
+    if c_style.get("tone"):
+        style_hint += f" Тон: {c_style['tone']}."
+    gen_prompt = (
+        f"Сформулируй сообщение в WhatsApp для {label} по поручению владельца: «{raw}».{style_hint} "
+        f"Пиши только текст сообщения от лица владельца, без пояснений и без обращения к владельцу."
+    )
+    msg_text, err = ask_ai("whatsapp", cid, gen_prompt, allow_web=False, contact_name=label)
+    msg_text = _sanitize_wa_reply_leakage(msg_text)
+    if err or not msg_text:
+        return False, ""
+    set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
+    if is_question:
+        create_wa_task(cid, label, raw, rules=f"Стиль: {c_style.get('tone') or get_setting('wa_style', '')}")
+    ok, res = wa_send_humanlike(cid, msg_text, delay_override=0.0)
+    if ok:
+        return True, f"✅ Отправлено в WA ({label})" + (" — поручение активно." if is_question else ".")
+    return True, f"⚠️ Не удалось отправить в WA ({label}): {res}"
+
+
 def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", voice_input=False):
     if not text and not image_b64:
         return
@@ -3198,7 +3282,11 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
                     continue
                 _lines.append(_ln)
             reply = "\n".join(_lines).strip()
-        final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
+        handled_wa, wa_status = _try_wa_fallback_dispatch(chat_id, text, reply)
+        if handled_wa:
+            final, dynamic_buttons = (wa_status or "Готово."), []
+        else:
+            final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
         if voice_input:
             spoken = re.sub(r"\[[^\]]+\]", "", final).strip()
             ogg = openai_tts(spoken) if spoken else b""
@@ -3873,6 +3961,7 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
 
 
 
