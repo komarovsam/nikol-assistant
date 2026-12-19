@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import tempfile
 import threading
@@ -15,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from functools import wraps
+from urllib.parse import parse_qsl
 
 import requests
 from flask import Flask, jsonify, request
@@ -41,6 +40,8 @@ GREEN_API_TOKEN_INSTANCE = (os.getenv("GREEN_API_TOKEN_INSTANCE") or "").strip()
 GREEN_API_BASE_URL = (os.getenv("GREEN_API_BASE_URL") or "https://api.green-api.com").rstrip("/")
 
 LOCAL_POLLING = (os.getenv("LOCAL_POLLING") or "0").strip() == "1"
+REQUIRE_WEBHOOK_SECRET = (os.getenv("REQUIRE_WEBHOOK_SECRET") or "0").strip() == "1"
+MINIAPP_AUTH_TTL_SECONDS = max(60, int(os.getenv("MINIAPP_AUTH_TTL_SECONDS", "86400")))
 DB_PATH = (os.getenv("DB_PATH") or "nikol_assistant.db").strip()
 DB_BACKUP_DIR = (
     os.getenv("DB_BACKUP_DIR")
@@ -55,16 +56,23 @@ WA_AUTO_SYNC_MINUTES = max(60, int(os.getenv("WA_AUTO_SYNC_MINUTES", "10080")))
 OUTBOX_RETRY_INTERVAL = max(15, int(os.getenv("OUTBOX_RETRY_INTERVAL", "60")))
 _last_wa_weekly_sync = 0.0
 _wa_sync_lock = threading.Lock()
+_db_backup_lock = threading.Lock()
+_db_init_lock = threading.Lock()
+_bg_loops_started = False
+_bg_loops_lock = threading.Lock()
 
 TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
 WHATSAPP_WEBHOOK_SECRET = (os.getenv("WHATSAPP_WEBHOOK_SECRET") or "").strip()
 MAX_HISTORY = max(4, min(int(os.getenv("MAX_HISTORY", "20")), 50))
-MAX_FILE_BYTES = max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(25 * 1024 * 1024))))
+MAX_FILE_BYTES = min(
+    int(app.config["MAX_CONTENT_LENGTH"]),
+    max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(20 * 1024 * 1024)))),
+)
 OPENAI_TRANSCRIPTION_MODEL = (os.getenv("OPENAI_TRANSCRIPTION_MODEL") or "gpt-transcribe").strip()
 OWNER_TZ_OFFSET_HOURS = int(os.getenv("OWNER_TZ_OFFSET_HOURS", "5"))
 OWNER_TZ = timezone(timedelta(hours=OWNER_TZ_OFFSET_HOURS))
 
-# Пункт 14: жёсткие таймауты (connect, read) и пул потоков
+# Жесткие таймауты (connect, read) и пул потоков
 REQUEST_TIMEOUT = (8, 45)
 WA_EXECUTOR = None
 try:
@@ -73,17 +81,44 @@ except Exception:
     WA_EXECUTOR = None
 
 session = requests.Session()
-session.headers.update({"User-Agent": "Nikol-Assistant/3.0"})
+session.headers.update({"User-Agent": "Nikol-Assistant/3.1"})
 
-# Пункт 16: дедупликация уведомлений владельцу (ключ -> timestamp)
+# Дедупликация уведомлений владельцу (ключ -> timestamp)
 _notify_dedup_lock = threading.Lock()
 _notify_dedup_cache = {}
 _notify_context_lock = threading.Lock()
 _last_mentioned_contacts = []  # список (name, chat_id)
 
+_ALLOWED_TABLES = {
+    "settings",
+    "knowledge",
+    "contacts",
+    "contact_styles",
+    "messages",
+    "finances",
+    "processed_updates",
+    "command_history",
+    "wa_tasks",
+    "wa_chat_aliases",
+    "outbox_queue",
+    "pending_wa_drafts",
+    "reminders",
+    "schedule_entries",
+    "pending_broadcasts",
+}
+
+
+def _escape_like(value):
+    return (
+        (value or "")
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
 
 def _request_with_retry(method, url, retries=2, timeout=REQUEST_TIMEOUT, **kwargs):
-    """Пункт 14: короткие ретраи на 429/5xx и сетевые ошибки."""
+    """Короткие ретраи на 429/5xx и сетевые ошибки."""
     last_exc = None
     for attempt in range(retries + 1):
         try:
@@ -103,16 +138,22 @@ def _request_with_retry(method, url, retries=2, timeout=REQUEST_TIMEOUT, **kwarg
 
 
 # =============================================================================
-# DATABASE & MIGRATIONS (Пункты 10, 11, 15, 18, 21, 26, 29)
+# DATABASE & MIGRATIONS
 # =============================================================================
-@contextmanager
-def db():
-    parent = os.path.dirname(os.path.abspath(DB_PATH))
+def _open_db_connection(path=None):
+    target_path = path or DB_PATH
+    parent = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(target_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def db(_backup=True):
+    conn = _open_db_connection(DB_PATH)
     try:
         yield conn
         conn.commit()
@@ -121,7 +162,8 @@ def db():
         raise
     finally:
         conn.close()
-        maybe_backup_database()
+        if _backup:
+            maybe_backup_database()
 
 
 def now_iso():
@@ -133,24 +175,26 @@ def owner_now():
 
 
 def maybe_backup_database(force=False):
-    """Создаёт согласованный SQLite-снимок + WAL checkpoint (Пункт 15)."""
+    """Создаёт согласованный SQLite-снимок + WAL checkpoint."""
     global _last_db_backup
-    now = time.time()
-    if not force and now - _last_db_backup < DB_BACKUP_INTERVAL:
-        return
-    if not os.path.exists(DB_PATH):
+    if not _db_backup_lock.acquire(blocking=False):
         return
     try:
+        now = time.time()
+        if not force and now - _last_db_backup < DB_BACKUP_INTERVAL:
+            return
+        if not os.path.exists(DB_PATH):
+            return
         os.makedirs(DB_BACKUP_DIR, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         backup_path = os.path.join(DB_BACKUP_DIR, f"nikol_{stamp}.sqlite3")
-        source = sqlite3.connect(DB_PATH, timeout=30)
+        source = _open_db_connection(DB_PATH)
         try:
             try:
-                source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                source.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except Exception:
                 pass
-            target = sqlite3.connect(backup_path)
+            target = sqlite3.connect(backup_path, timeout=30)
             try:
                 source.backup(target)
             finally:
@@ -167,10 +211,159 @@ def maybe_backup_database(force=False):
                 os.remove(old)
             except OSError:
                 pass
-        _last_db_backup = now
+        _last_db_backup = time.time()
         print(f"[Николь] Резервная копия БД создана: {backup_path}")
     except Exception as exc:
         print("[Николь] Не удалось создать резервную копию БД:", repr(exc))
+    finally:
+        _db_backup_lock.release()
+
+
+def _apply_schema_and_defaults(conn):
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS knowledge (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, fact TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS contacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        phone TEXT DEFAULT '', chat_id TEXT DEFAULT '',
+        tg_username TEXT DEFAULT '', tg_user_id TEXT DEFAULT '',
+        role_note TEXT DEFAULT '', source TEXT DEFAULT 'manual',
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS contact_styles (
+        contact_key TEXT PRIMARY KEY,
+        tone TEXT DEFAULT '',
+        salutation TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL,
+        chat_id TEXT NOT NULL, sender_name TEXT DEFAULT '',
+        direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_messages_chat
+        ON messages(platform, chat_id, id);
+    CREATE TABLE IF NOT EXISTS finances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+        amount REAL NOT NULL, currency TEXT DEFAULT 'KZT',
+        category TEXT DEFAULT 'общее', note TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS processed_updates (
+        update_key TEXT PRIMARY KEY, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS command_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL DEFAULT 'telegram',
+        chat_id TEXT NOT NULL, command_text TEXT NOT NULL, response_text TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_command_history_chat ON command_history(chat_id,id);
+    CREATE TABLE IF NOT EXISTS wa_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        contact_name TEXT DEFAULT '',
+        goal TEXT NOT NULL,
+        rules TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        last_summary TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wa_tasks_chat_status ON wa_tasks(chat_id,status);
+    CREATE TABLE IF NOT EXISTS wa_chat_aliases (
+        alias_id TEXT PRIMARY KEY,
+        canonical_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS outbox_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel TEXT NOT NULL,
+        target TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at REAL NOT NULL DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbox_retry ON outbox_queue(next_retry_at, id);
+    CREATE TABLE IF NOT EXISTS pending_wa_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tg_chat_id TEXT NOT NULL,
+        target_raw TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        contact_name TEXT DEFAULT '',
+        draft_text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reminders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        due_at REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);
+    CREATE TABLE IF NOT EXISTS schedule_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_name TEXT NOT NULL,
+        group_name TEXT DEFAULT '',
+        weekday INTEGER NOT NULL,
+        time_slot TEXT NOT NULL,
+        contact_chat_id TEXT DEFAULT '',
+        fee_amount REAL DEFAULT 0,
+        currency TEXT DEFAULT 'KZT',
+        payment_status TEXT DEFAULT 'pending',
+        payment_note TEXT DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pending_broadcasts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tg_chat_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        items_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+    );
+    """)
+    _ensure_column(conn, "contacts", "timezone", "TEXT DEFAULT 'UTC+5'")
+    _ensure_column(conn, "contacts", "format_pref", "TEXT DEFAULT ''")
+    _ensure_column(conn, "contacts", "agreements", "TEXT DEFAULT ''")
+
+    defaults = {
+        "user_name": "Семён Викторович",
+        "assistant_name": "Николь",
+        "wa_global_enabled": "1",
+        "wa_style": "вежливый, деловой, живой",
+        "tg_style": "живой, естественный, без канцелярита",
+        "wa_delegated_chats": "[]",
+        "wa_allow_all_chats": "1",
+        "legacy_wa_autoreply": "1",
+        "wa_facts_only_reports": "1",
+        "wa_mirror_delegated_to_tg": "0",
+        "wa_summary_to_tg": "0",
+        "wa_first_reply_greeting": "",
+        "wa_last_weekly_sync": "",
+        "tg_voice_no_text_dup": "1",
+        "quiet_hours_enabled": "1",
+        "quiet_start_hour": "23",
+        "quiet_end_hour": "7",
+        "briefing_morning_done": "",
+        "briefing_evening_done": "",
+    }
+    for key, value in defaults.items():
+        conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+    conn.execute("DELETE FROM processed_updates WHERE created_at < ?", (cutoff,))
 
 
 def restore_database_from_bytes(raw_bytes):
@@ -193,12 +386,14 @@ def restore_database_from_bytes(raw_bytes):
         finally:
             check.close()
         maybe_backup_database(force=True)
-        for suffix in ("-wal", "-shm"):
-            sidecar = DB_PATH + suffix
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
-        os.replace(temp_path, DB_PATH)
-        init_db()
+        with _db_init_lock:
+            for suffix in ("-wal", "-shm"):
+                sidecar = DB_PATH + suffix
+                if os.path.exists(sidecar):
+                    os.remove(sidecar)
+            os.replace(temp_path, DB_PATH)
+            with db(_backup=False) as conn:
+                _apply_schema_and_defaults(conn)
         maybe_backup_database(force=True)
         return True, "Восстановление завершено. Данные из резервной копии загружены."
     except Exception as exc:
@@ -249,170 +444,29 @@ def restore_latest_backup_if_needed():
 
 
 def _ensure_column(conn, table, col, col_def):
+    if table not in _ALLOWED_TABLES:
+        raise ValueError(f"Table not allowed: {table}")
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", col):
+        raise ValueError(f"Invalid column name: {col}")
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if col not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
 
 
 def init_db():
-    with db() as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY, value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS knowledge (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, fact TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS contacts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-            phone TEXT DEFAULT '', chat_id TEXT DEFAULT '',
-            tg_username TEXT DEFAULT '', tg_user_id TEXT DEFAULT '',
-            role_note TEXT DEFAULT '', source TEXT DEFAULT 'manual',
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS contact_styles (
-            contact_key TEXT PRIMARY KEY,
-            tone TEXT DEFAULT '',
-            salutation TEXT DEFAULT '',
-            notes TEXT DEFAULT '',
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL,
-            chat_id TEXT NOT NULL, sender_name TEXT DEFAULT '',
-            direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_messages_chat
-            ON messages(platform, chat_id, id);
-        CREATE TABLE IF NOT EXISTS finances (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
-            amount REAL NOT NULL, currency TEXT DEFAULT 'KZT',
-            category TEXT DEFAULT 'общее', note TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS processed_updates (
-            update_key TEXT PRIMARY KEY, created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS command_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL DEFAULT 'telegram',
-            chat_id TEXT NOT NULL, command_text TEXT NOT NULL, response_text TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_command_history_chat ON command_history(chat_id,id);
-        CREATE TABLE IF NOT EXISTS wa_tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id TEXT NOT NULL,
-            contact_name TEXT DEFAULT '',
-            goal TEXT NOT NULL,
-            rules TEXT DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'active',
-            last_summary TEXT DEFAULT '',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_wa_tasks_chat_status ON wa_tasks(chat_id,status);
-        CREATE TABLE IF NOT EXISTS wa_chat_aliases (
-            alias_id TEXT PRIMARY KEY,
-            canonical_id TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS outbox_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            channel TEXT NOT NULL,
-            target TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            next_retry_at REAL NOT NULL DEFAULT 0,
-            last_error TEXT DEFAULT '',
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_outbox_retry ON outbox_queue(next_retry_at, id);
-        CREATE TABLE IF NOT EXISTS pending_wa_drafts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tg_chat_id TEXT NOT NULL,
-            target_raw TEXT NOT NULL,
-            chat_id TEXT NOT NULL,
-            contact_name TEXT DEFAULT '',
-            draft_text TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS reminders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id TEXT NOT NULL,
-            text TEXT NOT NULL,
-            due_at REAL NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);
-        CREATE TABLE IF NOT EXISTS schedule_entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            student_name TEXT NOT NULL,
-            group_name TEXT DEFAULT '',
-            weekday INTEGER NOT NULL,
-            time_slot TEXT NOT NULL,
-            contact_chat_id TEXT DEFAULT '',
-            fee_amount REAL DEFAULT 0,
-            currency TEXT DEFAULT 'KZT',
-            payment_status TEXT DEFAULT 'pending',
-            payment_note TEXT DEFAULT '',
-            active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS pending_broadcasts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tg_chat_id TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            items_json TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at TEXT NOT NULL
-        );
-        """)
-        _ensure_column(conn, "contacts", "timezone", "TEXT DEFAULT 'UTC+5'")
-        _ensure_column(conn, "contacts", "format_pref", "TEXT DEFAULT ''")
-        _ensure_column(conn, "contacts", "agreements", "TEXT DEFAULT ''")
-
-        # Пункт 27: по умолчанию тихий автономный WA (без уведомлений в личку Telegram)
-        # Пункт 2: полный автономный режим WA включён по умолчанию
-        defaults = {
-            "user_name": "Семён Викторович",
-            "assistant_name": "Николь",
-            "wa_global_enabled": "1",
-            "wa_style": "вежливый, деловой, живой",
-            "tg_style": "живой, естественный, без канцелярита",
-            "wa_delegated_chats": "[]",
-            "wa_allow_all_chats": "1",
-            "legacy_wa_autoreply": "1",
-            "wa_facts_only_reports": "1",
-            "wa_mirror_delegated_to_tg": "0",
-            "wa_summary_to_tg": "0",
-            "wa_first_reply_greeting": "",
-            "wa_last_weekly_sync": "",
-            "tg_voice_no_text_dup": "1",
-            "quiet_hours_enabled": "1",
-            "quiet_start_hour": "23",
-            "quiet_end_hour": "7",
-            "briefing_morning_done": "",
-            "briefing_evening_done": "",
-        }
-        for key, value in defaults.items():
-            conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
-
-        # Пункт 15: ротация старых processed_updates (> 14 дней)
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
-        conn.execute("DELETE FROM processed_updates WHERE created_at < ?", (cutoff,))
+    with _db_init_lock:
+        with db(_backup=False) as conn:
+            _apply_schema_and_defaults(conn)
 
 
 def get_setting(key, default=""):
-    with db() as conn:
+    with db(_backup=False) as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row["value"] if row else default
 
 
 def set_setting(key, value):
-    with db() as conn:
+    with db(_backup=False) as conn:
         conn.execute(
             """
             INSERT INTO settings(key,value) VALUES(?,?)
@@ -426,7 +480,7 @@ def mark_update_once(key):
     if not key:
         return True
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             conn.execute("INSERT INTO processed_updates(update_key,created_at) VALUES(?,?)", (key, now_iso()))
         return True
     except sqlite3.IntegrityError:
@@ -434,7 +488,7 @@ def mark_update_once(key):
 
 
 # =============================================================================
-# MEMORY / HISTORY / SEARCH (Пункты 24, 25, 29)
+# MEMORY / HISTORY / SEARCH
 # =============================================================================
 def log_message(platform, chat_id, sender_name, direction, text):
     with db() as conn:
@@ -451,7 +505,7 @@ def log_owner_command(chat_id, command_text):
     command_text = (command_text or "").strip()
     if not command_text:
         return
-    with db() as conn:
+    with db(_backup=False) as conn:
         conn.execute(
             "INSERT INTO command_history(platform,chat_id,command_text,created_at) VALUES('telegram',?,?,?)",
             (str(chat_id), command_text[:12000], now_iso()),
@@ -462,24 +516,25 @@ def search_messages(query, platform="", limit=15):
     q = (query or "").strip()
     if not q:
         return []
-    with db() as conn:
+    pattern = f"%{_escape_like(q.lower())}%"
+    with db(_backup=False) as conn:
         if platform:
             rows = conn.execute(
                 """
                 SELECT platform, chat_id, sender_name, direction, text, created_at
-                FROM messages WHERE platform=? AND lower(text) LIKE ?
+                FROM messages WHERE platform=? AND lower(text) LIKE ? ESCAPE '\\'
                 ORDER BY id DESC LIMIT ?
                 """,
-                (platform, f"%{q.lower()}%", int(limit)),
+                (platform, pattern, int(limit)),
             ).fetchall()
         else:
             rows = conn.execute(
                 """
                 SELECT platform, chat_id, sender_name, direction, text, created_at
-                FROM messages WHERE lower(text) LIKE ?
+                FROM messages WHERE lower(text) LIKE ? ESCAPE '\\'
                 ORDER BY id DESC LIMIT ?
                 """,
-                (f"%{q.lower()}%", int(limit)),
+                (pattern, int(limit)),
             ).fetchall()
     return [dict(r) for r in reversed(rows)]
 
@@ -497,7 +552,7 @@ def add_knowledge(fact):
 
 
 def get_all_knowledge(limit=150):
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute("SELECT id,fact,created_at FROM knowledge ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
 
@@ -513,7 +568,10 @@ def remove_knowledge_by_query(query):
         if q.isdigit():
             cur = conn.execute("DELETE FROM knowledge WHERE id=?", (int(q),))
         else:
-            cur = conn.execute("DELETE FROM knowledge WHERE lower(fact) LIKE ?", (f"%{q.lower()}%",))
+            cur = conn.execute(
+                "DELETE FROM knowledge WHERE lower(fact) LIKE ? ESCAPE '\\'",
+                (f"%{_escape_like(q.lower())}%",),
+            )
         return cur.rowcount
 
 
@@ -564,7 +622,7 @@ def get_contact_style(chat_id, contact_name=""):
             keys.append(row["name"].strip().lower())
         if row["role_note"]:
             keys.append(row["role_note"].strip().lower())
-    with db() as conn:
+    with db(_backup=False) as conn:
         for k in keys:
             r = conn.execute("SELECT * FROM contact_styles WHERE contact_key=?", (k,)).fetchone()
             if r:
@@ -573,7 +631,7 @@ def get_contact_style(chat_id, contact_name=""):
 
 
 # =============================================================================
-# CONTACTS / ALIASES / DELEGATION (Пункты 1, 2, 7, 18, 30)
+# CONTACTS / ALIASES / DELEGATION
 # =============================================================================
 def normalize_phone(value):
     digits = re.sub(r"\D", "", value or "")
@@ -625,7 +683,7 @@ def link_wa_chat_alias(alias_id, canonical_id):
     if not a or not c or a == c:
         return
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO wa_chat_aliases(alias_id, canonical_id) VALUES (?, ?)",
                 (a, c),
@@ -641,7 +699,7 @@ def resolve_wa_chat_aliases(chat_id):
     if not canon:
         return list(candidates)
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             rows = conn.execute(
                 "SELECT alias_id, canonical_id FROM wa_chat_aliases WHERE canonical_id = ? OR alias_id = ?",
                 (canon, raw.lower()),
@@ -655,7 +713,6 @@ def resolve_wa_chat_aliases(chat_id):
 
 
 def remember_mentioned_contacts(pairs):
-    """Пункт 7: сохраняет последних упомянутых контактов для разрешения «им/ему/ей»."""
     clean = []
     for name, cid in pairs or []:
         c = normalize_wa_chat_id(cid) or canonical_wa_chat_id(cid)
@@ -674,7 +731,6 @@ def get_last_mentioned_contacts():
 
 
 def is_wa_global_enabled():
-    """Пункт 30: глобальный рубильник WhatsApp."""
     return get_setting("wa_global_enabled", "1") == "1"
 
 
@@ -715,11 +771,6 @@ def set_wa_chat_delegated(chat_id, enabled=True):
 
 
 def set_wa_chat_delegated_full(chat_id, enabled=True, contact_name=""):
-    """
-    Пункты 2 и 30:
-    - При enabled=False для target='all' реально гасит все флаги, чистит список и останавливает задачи.
-    - Возвращает (label, changed).
-    """
     if is_all_chats_target(chat_id):
         prev_global = get_setting("wa_global_enabled", "1")
         prev_allow = get_setting("wa_allow_all_chats", "1")
@@ -783,16 +834,18 @@ def resolve_contact_chat(target):
         for t in re.findall(r"[а-яёa-z0-9]{2,}", target)
         if t.lower() not in {"жене", "жена", "мужу", "муж", "контакту", "для", "с", "у", "им", "ему", "ей"}
     ]
-    with db() as conn:
+    pat_target = f"%{_escape_like(target.lower())}%"
+    with db(_backup=False) as conn:
         rows = conn.execute(
-            "SELECT name,phone,chat_id,role_note FROM contacts WHERE lower(name) LIKE ? OR lower(role_note) LIKE ? ORDER BY updated_at DESC LIMIT 20",
-            (f"%{target.lower()}%", f"%{target.lower()}%"),
+            "SELECT name,phone,chat_id,role_note FROM contacts WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(role_note) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 20",
+            (pat_target, pat_target),
         ).fetchall()
         if not rows and tokens:
-            like_clauses = " OR ".join("lower(name) LIKE ? OR lower(role_note) LIKE ?" for _ in tokens)
+            like_clauses = " OR ".join("lower(name) LIKE ? ESCAPE '\\' OR lower(role_note) LIKE ? ESCAPE '\\'" for _ in tokens)
             params = []
             for t in tokens:
-                params.extend([f"%{t}%", f"%{t}%"])
+                p = f"%{_escape_like(t)}%"
+                params.extend([p, p])
             rows = conn.execute(
                 f"SELECT name,phone,chat_id,role_note FROM contacts WHERE {like_clauses} ORDER BY updated_at DESC LIMIT 20",
                 params,
@@ -890,24 +943,10 @@ def upsert_contact(
             )
 
 
-def delete_contact_by_query(query):
-    q = (query or "").strip()
-    if not q:
-        return 0
-    phone = normalize_phone(q)
-    with db() as conn:
-        cur = (
-            conn.execute("DELETE FROM contacts WHERE phone=?", (phone,))
-            if phone
-            else conn.execute("DELETE FROM contacts WHERE lower(name) LIKE ?", (f"%{q.lower()}%",))
-        )
-        return cur.rowcount
-
-
 def find_contact(chat_id):
     cid = normalize_wa_chat_id(chat_id)
     phone = cid.split("@")[0] if cid.endswith("@c.us") else ""
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute(
             "SELECT * FROM contacts WHERE chat_id=? OR (? != '' AND phone=?) LIMIT 1",
             (cid, phone, phone),
@@ -922,7 +961,7 @@ def contact_label(chat_id, fallback="Контакт"):
 
 
 def contact_context():
-    with db() as conn:
+    with db(_backup=False) as conn:
         rows = conn.execute(
             "SELECT name,phone,chat_id,tg_username,role_note,format_pref,agreements FROM contacts ORDER BY updated_at DESC LIMIT 80"
         ).fetchall()
@@ -969,7 +1008,7 @@ def get_active_wa_task(chat_id):
     cid = normalize_wa_chat_id(chat_id)
     if not cid:
         return None
-    with db() as conn:
+    with db(_backup=False) as conn:
         row = conn.execute(
             "SELECT * FROM wa_tasks WHERE chat_id=? AND status='active' ORDER BY id DESC LIMIT 1",
             (cid,),
@@ -977,14 +1016,14 @@ def get_active_wa_task(chat_id):
         if not row and cid.endswith("@c.us"):
             phone = cid.split("@")[0]
             row = conn.execute(
-                "SELECT * FROM wa_tasks WHERE chat_id LIKE ? AND status='active' ORDER BY id DESC LIMIT 1",
-                (f"{phone}@c.us",),
+                "SELECT * FROM wa_tasks WHERE chat_id LIKE ? ESCAPE '\\' AND status='active' ORDER BY id DESC LIMIT 1",
+                (f"{_escape_like(phone)}@c.us",),
             ).fetchone()
     return row
 
 
 def active_tasks_context(limit=15):
-    with db() as conn:
+    with db(_backup=False) as conn:
         rows = conn.execute(
             "SELECT id,chat_id,contact_name,goal FROM wa_tasks WHERE status='active' ORDER BY id DESC LIMIT ?",
             (limit,),
@@ -994,16 +1033,8 @@ def active_tasks_context(limit=15):
     return "; ".join(f"#{r['id']} {r['contact_name'] or r['chat_id']}: {r['goal']}" for r in rows)
 
 
-def finish_wa_task(task_id, summary=""):
-    with db() as conn:
-        conn.execute(
-            "UPDATE wa_tasks SET status='completed',last_summary=?,updated_at=? WHERE id=?",
-            ((summary or "Задача завершена")[:2000], now_iso(), int(task_id)),
-        )
-
-
 def active_wa_tasks():
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute("SELECT id FROM wa_tasks WHERE status='active'").fetchall()
 
 
@@ -1017,8 +1048,8 @@ def cancel_wa_task(chat_id):
         if cur.rowcount == 0 and cid.endswith("@c.us"):
             phone = cid.split("@")[0]
             cur = conn.execute(
-                "UPDATE wa_tasks SET status='cancelled',updated_at=? WHERE chat_id LIKE ? AND status='active'",
-                (now_iso(), f"{phone}@c.us"),
+                "UPDATE wa_tasks SET status='cancelled',updated_at=? WHERE chat_id LIKE ? ESCAPE '\\' AND status='active'",
+                (now_iso(), f"{_escape_like(phone)}@c.us"),
             )
         return cur.rowcount
 
@@ -1033,8 +1064,8 @@ def add_wa_task_guidance(chat_id, instruction):
         if not task and cid.endswith("@c.us"):
             phone = cid.split("@")[0]
             task = conn.execute(
-                "SELECT * FROM wa_tasks WHERE chat_id LIKE ? AND status IN ('active','waiting_owner') ORDER BY id DESC LIMIT 1",
-                (f"{phone}@c.us",),
+                "SELECT * FROM wa_tasks WHERE chat_id LIKE ? ESCAPE '\\' AND status IN ('active','waiting_owner') ORDER BY id DESC LIMIT 1",
+                (f"{_escape_like(phone)}@c.us",),
             ).fetchone()
     if not task:
         return False
@@ -1049,7 +1080,7 @@ def add_wa_task_guidance(chat_id, instruction):
 
 
 def create_pending_wa_draft(tg_chat_id, target_raw, chat_id, contact_name, draft_text):
-    with db() as conn:
+    with db(_backup=False) as conn:
         cur = conn.execute(
             """
             INSERT INTO pending_wa_drafts(tg_chat_id,target_raw,chat_id,contact_name,draft_text,status,created_at)
@@ -1061,12 +1092,12 @@ def create_pending_wa_draft(tg_chat_id, target_raw, chat_id, contact_name, draft
 
 
 def get_pending_wa_draft(draft_id):
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute("SELECT * FROM pending_wa_drafts WHERE id=?", (int(draft_id),)).fetchone()
 
 
 def set_pending_wa_draft_status(draft_id, status):
-    with db() as conn:
+    with db(_backup=False) as conn:
         conn.execute("UPDATE pending_wa_drafts SET status=? WHERE id=?", (str(status), int(draft_id)))
 
 
@@ -1082,9 +1113,8 @@ def create_reminder(chat_id, text, delay_minutes=0, due_ts=0.0):
 
 
 def flush_due_reminders_once():
-    """Пункт 11 & 13: отправляет просроченные напоминания."""
     now_ts = time.time()
-    with db() as conn:
+    with db(_backup=False) as conn:
         rows = conn.execute(
             "SELECT * FROM reminders WHERE status='pending' AND due_at <= ? ORDER BY due_at ASC LIMIT 30",
             (now_ts,),
@@ -1098,7 +1128,7 @@ def flush_due_reminders_once():
                 entity_type="reminder",
                 entity_id=row["id"],
             )
-            with db() as conn:
+            with db(_backup=False) as conn:
                 conn.execute("UPDATE reminders SET status='sent' WHERE id=?", (row["id"],))
             fired += 1
         except Exception as exc:
@@ -1123,7 +1153,7 @@ def add_schedule_entry(student_name, weekday, time_slot, group_name="", contact_
 
 
 def get_schedule_for_weekday(weekday):
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute(
             "SELECT * FROM schedule_entries WHERE active=1 AND weekday=? ORDER BY time_slot ASC",
             (int(weekday),),
@@ -1142,7 +1172,7 @@ def add_finance(kind, amount, currency="KZT", category="общее", note=""):
 
 
 def finance_summary():
-    with db() as conn:
+    with db(_backup=False) as conn:
         return conn.execute(
             "SELECT kind,currency,SUM(amount) AS total FROM finances GROUP BY kind,currency ORDER BY currency,kind"
         ).fetchall()
@@ -1150,7 +1180,7 @@ def finance_summary():
 
 def enqueue_outbox(channel, target, payload, last_error=""):
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             conn.execute(
                 """
                 INSERT INTO outbox_queue(channel,target,payload_json,attempts,next_retry_at,last_error,created_at)
@@ -1165,7 +1195,7 @@ def enqueue_outbox(channel, target, payload, last_error=""):
 def flush_outbox_once(limit=25):
     now_ts = time.time()
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             rows = conn.execute(
                 "SELECT * FROM outbox_queue WHERE next_retry_at <= ? ORDER BY id ASC LIMIT ?",
                 (now_ts, int(limit)),
@@ -1194,7 +1224,7 @@ def flush_outbox_once(limit=25):
                 ok = bool(res and res.get("ok"))
                 err = "Telegram API error" if not ok else ""
         try:
-            with db() as conn:
+            with db(_backup=False) as conn:
                 if ok:
                     conn.execute("DELETE FROM outbox_queue WHERE id=?", (row["id"],))
                     sent += 1
@@ -1315,7 +1345,6 @@ def tg_send_text(chat_id, text, keyboard=False):
 
 
 def tg_send_text_with_status_buttons(chat_id, text, entity_type="task", entity_id=0):
-    """Пункт 9: кнопки статуса «Выполнил» / «Не выполнил» / «Отложить»."""
     tg_api(
         "sendMessage",
         {
@@ -1358,7 +1387,6 @@ def tg_send_draft_approval(chat_id, draft_id, contact_label_text, chat_target, d
 
 
 def tg_send_broadcast_approval(chat_id, broadcast_id, reason, items):
-    """Пункты 21 и 26: предпросмотр и подтверждение массовой рассылки."""
     lines = [f"📣 Рассылка ({reason}) — {len(items)} получателей:"]
     for it in items[:20]:
         lines.append(f"• {it.get('name')} ({it.get('chat_id')}): «{it.get('message')}»")
@@ -1457,7 +1485,6 @@ def tg_download_file(file_id):
 
 
 def notify_owner(text, dedup_key="", window_sec=60, critical=False):
-    """Пункты 16, 20, 27: дедупликация, тихие окна и контроль спама в личку."""
     if not TELEGRAM_ALLOWED_USER_ID or not text:
         return
     if dedup_key:
@@ -1503,15 +1530,16 @@ def wa_show_typing(chat_id):
         print("[WA typing]", exc)
 
 
-def wa_send_humanlike(chat_id, text):
+def wa_send_humanlike(chat_id, text, delay_override=None):
     if not is_wa_global_enabled():
         return False, "Глобальный режим WhatsApp остановлен владельцем."
     clean = (text or "").strip()
     if not clean:
         return False, "Пустое сообщение."
     wa_show_typing(chat_id)
-    delay = min(3.5, max(0.6, len(clean) / 240.0))
-    time.sleep(delay)
+    delay = delay_override if delay_override is not None else min(3.5, max(0.6, len(clean) / 240.0))
+    if delay > 0:
+        time.sleep(delay)
     return wa_send_message(chat_id, clean)
 
 
@@ -1534,7 +1562,7 @@ def wa_send_message(chat_id, text, _allow_queue=True):
             log_message("whatsapp", cid, "Николь", "out", text)
             return True, "ok"
         err = f"Green-API {r.status_code}: {r.text[:250]}"
-        if _allow_queue and r.status_code in (401, 402, 403, 429, 500, 502, 503, 504):
+        if _allow_queue and r.status_code in (401, 402, 403, 408, 429, 500, 502, 503, 504):
             enqueue_outbox("whatsapp", cid, {"text": str(text)[:4000]}, err)
         return False, err
     except requests.RequestException as exc:
@@ -1678,7 +1706,7 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
 
 
 # =============================================================================
-# OPENAI RESPONSES API & POST-FILTERS (Пункты 1, 3, 6, 28, 29)
+# OPENAI RESPONSES API & POST-FILTERS
 # =============================================================================
 def openai_request(payload, timeout=90):
     if not OPENAI_API_KEY:
@@ -1749,7 +1777,6 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
 
 
 def detect_wa_delegation_intent(owner_text):
-    """Пункт 1: строгое распознавание управления доступом (без срабатывания на «отвечай грубо» / «напиши»)."""
     txt = (owner_text or "").strip()
     if not txt:
         return None
@@ -1767,7 +1794,6 @@ def detect_wa_delegation_intent(owner_text):
 
 
 def _sanitize_wa_reply_leakage(text):
-    """Пункт 28: пост-фильтр против утечки системных инструкций и тегов в WhatsApp."""
     t = (text or "").strip()
     if not t:
         return ""
@@ -1802,7 +1828,6 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
         f"Ты — {name}, личный AI-ассистент и секретарь владельца ({user}).",
         f"Текущее время владельца: {now_local}.",
         f"Стиль общения: {style}. Пиши по-русски, без канцелярита и воды.",
-        # Пункт 3: убраны названия городов, запрет раскрывать локацию
         "Запрещено раскрывать местоположение, город или адрес владельца посторонним в любом чате, если это явно не разрешено правилами.",
         "У тебя есть доступ к веб-поиску для актуальных фактов.",
         "Никогда не выдумывай факты, финансы, переписки и статусы.",
@@ -1852,7 +1877,6 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             ),
             "Если собеседник просит картинку: [GEN_IMAGE: промпт]. Если файл: [GEN_DOC: имя.csv|txt|md|html :: текст].",
         ]
-    # Пункт 6: приоритетные правила в конце промпта
     lines.append(f"ПРИОРИТЕТНЫЕ ПРАВИЛА И МАНЕРА ОБЩЕНИЯ (перевешивают старую историю):\n{facts}")
     return "\n".join(lines)
 
@@ -1898,7 +1922,7 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
 
 def get_recent_messages(platform, chat_id, limit=MAX_HISTORY):
     cid = normalize_wa_chat_id(chat_id) if platform == "whatsapp" else str(chat_id)
-    with db() as conn:
+    with db(_backup=False) as conn:
         if platform == "whatsapp" and cid:
             aliases = resolve_wa_chat_aliases(cid)
             if aliases:
@@ -1925,7 +1949,7 @@ def has_prior_wa_incoming(chat_id):
     if not cid:
         return False
     aliases = resolve_wa_chat_aliases(cid)
-    with db() as conn:
+    with db(_backup=False) as conn:
         if aliases:
             placeholders = ",".join("?" for _ in aliases)
             row = conn.execute(
@@ -2011,13 +2035,69 @@ def openai_tts(text):
 
 
 # =============================================================================
-# TAGS / ACTIONS / ANALYTICS / BROADCAST (Пункты 4, 7, 9, 10, 11, 21, 23, 26, 29)
+# TAGS / ACTIONS / ANALYTICS / BROADCAST
 # =============================================================================
-TAG_RE = re.compile(
-    r"\[(LEARN|FORGET|SET_STYLE|SET_KEYBOARD|SET_CONTACT_STYLE|FINANCE|SAVE_CONTACT|SEND_WA|WA_TASK|WA_DELEGATE|WA_GUIDE|WA_STOP|REMIND|ADD_SCHEDULE|MARK_PAID|BROADCAST_SCHEDULE|ANALYZE_CHATS|GEN_IMAGE|GEN_DOC|BUTTONS)\s*:\s*([\s\S]*?)\]"
+_TAG_NAMES = (
+    "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "SET_CONTACT_STYLE",
+    "FINANCE", "SAVE_CONTACT", "SEND_WA", "WA_TASK", "WA_DELEGATE",
+    "WA_GUIDE", "WA_STOP", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
+    "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_DOC", "BUTTONS",
+)
+TAG_HEADER_RE = re.compile(
+    r"\[(" + "|".join(_TAG_NAMES) + r")\s*:\s*",
 )
 WA_DONE_RE = re.compile(r"\[WA_TASK_DONE\s*:\s*([\s\S]*?)\]")
 WA_NEED_OWNER_RE = re.compile(r"\[WA_NEED_OWNER\s*:\s*([\s\S]*?)\]")
+
+
+def extract_tags_balanced(text):
+    """Извлекает теги с учётом вложенных квадратных скобок и строковых литералов."""
+    src = text or ""
+    matches = []
+    spans = []
+    pos = 0
+    while pos < len(src):
+        m = TAG_HEADER_RE.search(src, pos)
+        if not m:
+            break
+        tag = m.group(1)
+        idx = m.end()
+        depth = 1
+        in_str = False
+        escape = False
+        end_idx = -1
+        while idx < len(src):
+            ch = src[idx]
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            idx += 1
+        if end_idx == -1:
+            pos = m.end()
+            continue
+        payload = src[m.end() : end_idx].strip()
+        matches.append((tag, payload))
+        spans.append((m.start(), end_idx + 1))
+        pos = end_idx + 1
+
+    cleaned_parts = []
+    cursor = 0
+    for start, end in spans:
+        cleaned_parts.append(src[cursor:start])
+        cursor = end
+    cleaned_parts.append(src[cursor:])
+    return matches, "".join(cleaned_parts)
 
 
 def parse_json_tag(raw):
@@ -2029,9 +2109,8 @@ def parse_json_tag(raw):
 
 
 def _build_chats_digest(hours=24, include_groups=True):
-    """Пункт 23: дайджест переписок за N часов (группы только чтение)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(hours)))).isoformat()
-    with db() as conn:
+    with db(_backup=False) as conn:
         rows = conn.execute(
             "SELECT chat_id, sender_name, direction, text, created_at FROM messages WHERE platform='whatsapp' AND created_at >= ? ORDER BY id DESC LIMIT 400",
             (cutoff,),
@@ -2056,7 +2135,6 @@ def _build_chats_digest(hours=24, include_groups=True):
 
 
 def _prepare_schedule_broadcast(tg_chat_id, weekday, reason, template):
-    """Пункт 26: собирает участников дня из расписания и готовит черновик массовой рассылки."""
     entries = get_schedule_for_weekday(weekday)
     items = []
     for e in entries:
@@ -2074,7 +2152,7 @@ def _prepare_schedule_broadcast(tg_chat_id, weekday, reason, template):
     if not items:
         return 0, "Не нашла участников с номерами WhatsApp в расписании на этот день."
     remember_mentioned_contacts([(x["name"], x["chat_id"]) for x in items])
-    with db() as conn:
+    with db(_backup=False) as conn:
         cur = conn.execute(
             "INSERT INTO pending_broadcasts(tg_chat_id,reason,items_json,status,created_at) VALUES(?,?,?,'pending',?)",
             (str(tg_chat_id), reason[:500], json.dumps(items, ensure_ascii=False), now_iso()),
@@ -2086,8 +2164,8 @@ def _prepare_schedule_broadcast(tg_chat_id, weekday, reason, template):
 
 def process_wa_media_tags(wa_chat_id, text):
     notes = []
-    for m in TAG_RE.finditer(text or ""):
-        tag, payload = m.group(1), m.group(2).strip()
+    matches, cleaned_raw = extract_tags_balanced(text or "")
+    for tag, payload in matches:
         if tag == "GEN_IMAGE":
             img, err = openai_generate_image(payload)
             if img:
@@ -2101,7 +2179,7 @@ def process_wa_media_tags(wa_chat_id, text):
                 ok, res = wa_send_file(wa_chat_id, body.encode("utf-8"), safe, caption="Готово.")
                 if not ok:
                     notes.append(f"[не удалось отправить файл {safe}: {res}]")
-    clean = _sanitize_wa_reply_leakage(TAG_RE.sub("", text or ""))
+    clean = _sanitize_wa_reply_leakage(cleaned_raw)
     if notes:
         clean = (clean + "\n" if clean else "") + "\n".join(notes)
     return clean
@@ -2110,9 +2188,8 @@ def process_wa_media_tags(wa_chat_id, text):
 def process_tags(tg_chat_id, text, original_owner_text=""):
     notes = []
     dynamic_buttons = []
-    matches = list(TAG_RE.finditer(text or ""))
-    for m in matches:
-        tag, payload = m.group(1), m.group(2).strip()
+    matches, cleaned_raw = extract_tags_balanced(text or "")
+    for tag, payload in matches:
         if tag == "LEARN":
             if add_knowledge(payload):
                 notes.append(f"Запомнила: {payload}")
@@ -2224,7 +2301,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     )
                     opening = _sanitize_wa_reply_leakage(response_text(data) if not error else "")
                 if opening:
-                    ok, res = wa_send_humanlike(cid, opening)
+                    ok, res = wa_send_humanlike(cid, opening, delay_override=0.0)
                     notes.append(f"Поручение #{task_id} запущено ({label}): отправлено." if ok else f"Поручение #{task_id}: ошибка {res}")
                 else:
                     notes.append(f"Поручение #{task_id} принято для {label}.")
@@ -2248,7 +2325,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 )
                 reply = _sanitize_wa_reply_leakage(response_text(data) if not error else "")
                 if reply:
-                    ok, res = wa_send_humanlike(cid, reply)
+                    ok, res = wa_send_humanlike(cid, reply, delay_override=0.0)
                     notes.append(f"Указание учтено, отправлено {label}." if ok else f"Ошибка отправки: {res}")
                 else:
                     notes.append(f"Указание для {label} сохранено.")
@@ -2290,7 +2367,10 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             curr = str(obj.get("currency") or "KZT").strip()
             if st:
                 with db() as conn:
-                    conn.execute("UPDATE schedule_entries SET payment_status='paid' WHERE lower(student_name) LIKE ?", (f"%{st.lower()}%",))
+                    conn.execute(
+                        "UPDATE schedule_entries SET payment_status='paid' WHERE lower(student_name) LIKE ? ESCAPE '\\'",
+                        (f"%{_escape_like(st.lower())}%",),
+                    )
                 if amt > 0:
                     add_finance("income", amt, curr, "занятия", f"Оплата: {st}")
                 notes.append(f"💳 Оплата отмечена: {st}.")
@@ -2324,7 +2404,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             if isinstance(obj, list):
                 dynamic_buttons.extend(obj[:8])
 
-    clean = TAG_RE.sub("", text or "").strip()
+    clean = cleaned_raw.strip()
     if notes:
         clean = (clean + "\n\n" if clean else "") + "\n".join(notes)
     return (clean or "Готово.", dynamic_buttons)
@@ -2375,7 +2455,7 @@ def export_contacts_csv():
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["name", "phone", "chat_id", "tg_username", "role_note", "source"])
-    with db() as conn:
+    with db(_backup=False) as conn:
         for r in conn.execute("SELECT name,phone,chat_id,tg_username,role_note,source FROM contacts ORDER BY name"):
             writer.writerow([r["name"], r["phone"], r["chat_id"], r["tg_username"], r["role_note"], r["source"]])
     return out.getvalue().encode("utf-8-sig")
@@ -2393,7 +2473,7 @@ def handle_command(chat_id, text):
     if cmd in ("📊 Сводка", "/summary"):
         rows = finance_summary()
         lines = [f"{r['currency']}: {'доход' if r['kind']=='income' else 'расход'} {r['total']:.2f}" for r in rows]
-        with db() as conn:
+        with db(_backup=False) as conn:
             unpaid = conn.execute("SELECT student_name, time_slot, fee_amount, currency FROM schedule_entries WHERE active=1 AND payment_status!='paid'").fetchall()
         unpaid_lines = [f"• {u['student_name']} ({u['time_slot']}): {u['fee_amount']} {u['currency']}" for u in unpaid]
         tg_send_text(chat_id, "📊 Финансовая сводка:\n" + ("\n".join(lines) or "Операций пока нет.") + ("\n\n⏳ Не оплатили:\n" + "\n".join(unpaid_lines) if unpaid_lines else ""))
@@ -2410,7 +2490,7 @@ def handle_command(chat_id, text):
         tg_send_text(chat_id, "📒 Контакты:\n" + contact_context())
         return True
     if cmd in ("🤝 Поручения", "/tasks"):
-        with db() as conn:
+        with db(_backup=False) as conn:
             rows = conn.execute("SELECT * FROM wa_tasks ORDER BY id DESC LIMIT 15").fetchall()
         if not rows:
             tg_send_text(chat_id, "🤝 Поручений пока нет.")
@@ -2429,7 +2509,7 @@ def handle_command(chat_id, text):
                 tg_send_document(chat_id, f.read(), "nikol_backup.sqlite3", "Резервная копия базы Николь")
         return True
     if cmd in ("⚙️ Настройки и Статус", "/status"):
-        with db() as conn:
+        with db(_backup=False) as conn:
             active_tasks_count = conn.execute("SELECT COUNT(*) FROM wa_tasks WHERE status='active'").fetchone()[0]
             outbox_count = conn.execute("SELECT COUNT(*) FROM outbox_queue").fetchone()[0]
             pending_rem = conn.execute("SELECT COUNT(*) FROM reminders WHERE status='pending'").fetchone()[0]
@@ -2483,6 +2563,56 @@ def _handle_owner_delegation_intent(chat_id, text):
     return True
 
 
+def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", voice_input=False):
+    if not text and not image_b64:
+        return
+    if text and handle_command(chat_id, text):
+        return
+
+    edit_draft_id = (get_setting(f"tg_edit_draft_id:{chat_id}", "") or "").strip()
+    if text and edit_draft_id.isdigit():
+        set_setting(f"tg_edit_draft_id:{chat_id}", "")
+        draft = get_pending_wa_draft(int(edit_draft_id))
+        if draft:
+            new_id = create_pending_wa_draft(chat_id, draft["target_raw"], draft["chat_id"], draft["contact_name"], text.strip())
+            tg_send_draft_approval(chat_id, new_id, draft["contact_name"] or draft["chat_id"], draft["chat_id"], text.strip())
+            return
+
+    log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
+    if text:
+        log_owner_command(chat_id, text)
+        m_learn = re.match(r"^(?:обучаю|правило|запомни как правило|запомни что)\s*[:\-]?\s*(.+)$", text.strip(), re.I | re.S)
+        if m_learn:
+            fact = m_learn.group(1).strip()
+            if fact and add_knowledge(fact):
+                tg_send_text(chat_id, f"🧠 Приняла в обучение: {fact}", keyboard=True)
+                return
+        if _handle_owner_delegation_intent(chat_id, text):
+            return
+
+    with typing_heartbeat("telegram", chat_id):
+        reply, err = ask_ai("telegram", chat_id, text, image_b64=image_b64, allow_web=True)
+        if err:
+            tg_send_text(chat_id, err)
+            return
+        final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
+        if voice_input:
+            cleaned_for_speech, _ = extract_tags_balanced(final)
+            spoken = re.sub(r"\[[^\]]+\]", "", final).strip()
+            ogg = openai_tts(spoken) if spoken else b""
+            no_dup = get_setting("tg_voice_no_text_dup", "1") == "1"
+            if ogg:
+                tg_send_voice(chat_id, ogg)
+                if not no_dup:
+                    tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
+                else:
+                    log_message("telegram", str(chat_id), "Николь", "out", str(final))
+            else:
+                tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
+        else:
+            tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
+
+
 def process_telegram_update(update):
     uid = update.get("update_id")
     if uid is not None and not mark_update_once(f"tg:{uid}"):
@@ -2520,22 +2650,26 @@ def process_telegram_update(update):
             if action == "dyn_btn":
                 set_pending_wa_draft_status(draft["id"], "used")
                 tg_answer_callback(cq_id, "Выполняю")
-                process_telegram_update({"update_id": int(time.time() * 1000), "message": {"chat": {"id": chat_id}, "from": {"id": user_id}, "text": draft["draft_text"]}})
+                sender_name = " ".join(x for x in (from_user.get("first_name", ""), from_user.get("last_name", "")) if x) or "Владелец"
+                _handle_tg_text_message(chat_id, user_id, sender_name, draft["draft_text"])
                 return
-            ok, res = wa_send_humanlike(draft["chat_id"], draft["draft_text"])
+            ok, res = wa_send_humanlike(draft["chat_id"], draft["draft_text"], delay_override=0.0)
             set_pending_wa_draft_status(draft["id"], "sent" if ok else "failed")
             tg_answer_callback(cq_id, "Отправлено" if ok else "Ошибка")
             tg_send_text(chat_id, f"{'✅ Отправлено в WA' if ok else '⚠️ Ошибка: ' + res}", keyboard=True)
             return
         if data.startswith(("bcast_send:", "bcast_cancel:")):
             action, raw_id = data.split(":", 1)
-            with db() as conn:
+            if not raw_id.isdigit():
+                tg_answer_callback(cq_id, "Некорректный ID")
+                return
+            with db(_backup=False) as conn:
                 b = conn.execute("SELECT * FROM pending_broadcasts WHERE id=?", (int(raw_id),)).fetchone()
             if not b or b["status"] != "pending":
                 tg_answer_callback(cq_id, "Уже обработано")
                 return
             if action == "bcast_cancel":
-                with db() as conn:
+                with db(_backup=False) as conn:
                     conn.execute("UPDATE pending_broadcasts SET status='cancelled' WHERE id=?", (b["id"],))
                 tg_answer_callback(cq_id, "Отменено")
                 tg_send_text(chat_id, "❌ Рассылка отменена.", keyboard=True)
@@ -2543,11 +2677,10 @@ def process_telegram_update(update):
             items = json.loads(b["items_json"] or "[]")
             sent_cnt = 0
             for it in items:
-                ok, _ = wa_send_humanlike(it.get("chat_id", ""), it.get("message", ""))
+                ok, _ = wa_send_humanlike(it.get("chat_id", ""), it.get("message", ""), delay_override=1.2)
                 if ok:
                     sent_cnt += 1
-                time.sleep(1.2)
-            with db() as conn:
+            with db(_backup=False) as conn:
                 conn.execute("UPDATE pending_broadcasts SET status='sent' WHERE id=?", (b["id"],))
             tg_answer_callback(cq_id, "Разослано")
             tg_send_text(chat_id, f"✅ Рассылка завершена: отправлено {sent_cnt} из {len(items)}.", keyboard=True)
@@ -2561,11 +2694,11 @@ def process_telegram_update(update):
                 tg_answer_callback(cq_id, "Статус обновлён")
             elif etype == "reminder" and eid.isdigit():
                 if action == "st_snooze":
-                    with db() as conn:
+                    with db(_backup=False) as conn:
                         conn.execute("UPDATE reminders SET status='pending', due_at=? WHERE id=?", (time.time() + 900, int(eid)))
                     tg_answer_callback(cq_id, "Отложено на 15 мин")
                 else:
-                    with db() as conn:
+                    with db(_backup=False) as conn:
                         conn.execute("UPDATE reminders SET status=? WHERE id=?", ("done" if action == "st_done" else "missed", int(eid)))
                     tg_answer_callback(cq_id, "Отмечено")
             return
@@ -2630,58 +2763,12 @@ def process_telegram_update(update):
         if raw:
             image_b64 = base64.b64encode(raw).decode("ascii")
 
-    if not text and not image_b64:
-        return
-    if text and handle_command(chat_id, text):
-        return
-
-    edit_draft_id = (get_setting(f"tg_edit_draft_id:{chat_id}", "") or "").strip()
-    if text and edit_draft_id.isdigit():
-        set_setting(f"tg_edit_draft_id:{chat_id}", "")
-        draft = get_pending_wa_draft(int(edit_draft_id))
-        if draft:
-            new_id = create_pending_wa_draft(chat_id, draft["target_raw"], draft["chat_id"], draft["contact_name"], text.strip())
-            tg_send_draft_approval(chat_id, new_id, draft["contact_name"] or draft["chat_id"], draft["chat_id"], text.strip())
-            return
-
-    # Пункт 25: сохраняем всю историю Telegram
-    log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
-    if text:
-        log_owner_command(chat_id, text)
-        m_learn = re.match(r"^(?:обучаю|правило|запомни как правило|запомни что)\s*[:\-]?\s*(.+)$", text.strip(), re.I | re.S)
-        if m_learn:
-            fact = m_learn.group(1).strip()
-            if fact and add_knowledge(fact):
-                tg_send_text(chat_id, f"🧠 Приняла в обучение: {fact}", keyboard=True)
-                return
-        if _handle_owner_delegation_intent(chat_id, text):
-            return
-
-    with typing_heartbeat("telegram", chat_id):
-        reply, err = ask_ai("telegram", chat_id, text, image_b64=image_b64, allow_web=True)
-        if err:
-            tg_send_text(chat_id, err)
-            return
-        final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
-        if voice_input:
-            spoken = re.sub(r"\[[^\]]+\]", "", final).strip()
-            ogg = openai_tts(spoken) if spoken else b""
-            no_dup = get_setting("tg_voice_no_text_dup", "1") == "1"
-            if ogg:
-                tg_send_voice(chat_id, ogg)
-                if not no_dup:
-                    tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
-                else:
-                    log_message("telegram", str(chat_id), "Николь", "out", str(final))
-            else:
-                tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
-        else:
-            tg_send_text_with_buttons(chat_id, final, dynamic_buttons, keyboard=True)
+    _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64=image_b64, voice_input=voice_input)
 
 
 def verify_webhook_secret(expected):
     if not expected:
-        return True
+        return not REQUIRE_WEBHOOK_SECRET
     provided = (
         request.headers.get("X-Webhook-Secret")
         or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
@@ -2777,11 +2864,9 @@ def _process_whatsapp_payload(payload):
     logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
     log_message("whatsapp", cid, label, "in", logged_text)
 
-    # Пункт 12 & 23: группы WA только чтение/анализ, без автоответов
     if is_group:
         return
 
-    # Пункт 30: жёсткий глобальный СТОП
     if not is_wa_global_enabled():
         return
 
@@ -2812,9 +2897,15 @@ def _process_whatsapp_payload(payload):
 
 
 # =============================================================================
-# BACKGROUND LOOPS (Пункты 11, 13, 17, 20)
+# BACKGROUND LOOPS
 # =============================================================================
 def _start_background_loops():
+    global _bg_loops_started
+    with _bg_loops_lock:
+        if _bg_loops_started:
+            return
+        _bg_loops_started = True
+
     def outbox_worker():
         time.sleep(5)
         flush_due_reminders_once()
@@ -2869,14 +2960,19 @@ def _start_background_loops():
 # =============================================================================
 def _verify_tg_init_data(init_data_raw):
     if not TELEGRAM_BOT_TOKEN:
-        return True, {}
+        return False, {}
     if not init_data_raw:
         return False, {}
     try:
-        from urllib.parse import parse_qsl
         pairs = dict(parse_qsl(init_data_raw, keep_blank_values=True))
         received_hash = pairs.pop("hash", "")
         if not received_hash:
+            return False, {}
+        auth_date_raw = pairs.get("auth_date", "")
+        if not auth_date_raw.isdigit():
+            return False, {}
+        auth_ts = int(auth_date_raw)
+        if abs(time.time() - auth_ts) > MINIAPP_AUTH_TTL_SECONDS:
             return False, {}
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret_key = hmac.new(b"WebAppData", TELEGRAM_BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
@@ -2943,7 +3039,7 @@ def mini_app_page():
 def api_summary():
     if not _require_miniapp_auth():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
-    with db() as conn:
+    with db(_backup=False) as conn:
         totals = [dict(r) for r in conn.execute("SELECT kind,currency,SUM(amount) AS total FROM finances GROUP BY kind,currency").fetchall()]
         sched = [dict(r) for r in conn.execute("SELECT * FROM schedule_entries WHERE active=1 ORDER BY weekday, time_slot").fetchall()]
         outbox_queued = conn.execute("SELECT COUNT(*) FROM outbox_queue").fetchone()[0]
@@ -2978,7 +3074,7 @@ def whatsapp_webhook():
 def health():
     queued = 0
     try:
-        with db() as conn:
+        with db(_backup=False) as conn:
             queued = conn.execute("SELECT COUNT(*) FROM outbox_queue").fetchone()[0]
     except Exception:
         queued = -1
@@ -2995,7 +3091,10 @@ def run_polling():
             continue
         for upd in res.get("result") or []:
             offset = upd["update_id"] + 1
-            threading.Thread(target=process_telegram_update, args=(upd,), daemon=True).start()
+            if WA_EXECUTOR is not None:
+                WA_EXECUTOR.submit(process_telegram_update, upd)
+            else:
+                threading.Thread(target=process_telegram_update, args=(upd,), daemon=True).start()
 
 
 try:
@@ -3013,3 +3112,4 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
