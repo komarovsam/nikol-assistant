@@ -89,7 +89,7 @@ except Exception:
     WA_EXECUTOR = None
 
 session = requests.Session()
-session.headers.update({"User-Agent": "Nikol-Assistant/3.5"})
+session.headers.update({"User-Agent": "Nikol-Assistant/3.9-v23"})
 _http_adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
 session.mount("https://", _http_adapter)
 session.mount("http://", _http_adapter)
@@ -118,6 +118,7 @@ _ALLOWED_TABLES = {
     "schedule_entries",
     "pending_broadcasts",
     "leases",
+    "wa_outbox_log",
 }
 
 
@@ -194,6 +195,7 @@ def acquire_lease(name, ttl_seconds=120):
     expires_at = now_ts + max(10, float(ttl_seconds))
     try:
         with db(_backup=False) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, expires_at REAL NOT NULL, updated_at TEXT NOT NULL)")
             conn.execute("DELETE FROM leases WHERE name=? AND expires_at <= ?", (name, now_ts))
             cur = conn.execute(
                 """
@@ -310,7 +312,8 @@ def _apply_schema_and_defaults(conn):
     CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL,
         chat_id TEXT NOT NULL, sender_name TEXT DEFAULT '',
-        direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL
+        direction TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL,
+        wa_message_id TEXT DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_messages_chat
         ON messages(platform, chat_id, id);
@@ -412,11 +415,24 @@ def _apply_schema_and_defaults(conn):
         expires_at REAL NOT NULL,
         updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS wa_outbox_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        seq INTEGER NOT NULL,
+        chat_id TEXT NOT NULL,
+        contact_name TEXT DEFAULT '',
+        text TEXT NOT NULL,
+        wa_message_id TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'sent',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wa_outbox_log_seq ON wa_outbox_log(id DESC);
     """)
     _ensure_column(conn, "contacts", "timezone", "TEXT DEFAULT 'UTC+5'")
     _ensure_column(conn, "contacts", "format_pref", "TEXT DEFAULT ''")
     _ensure_column(conn, "contacts", "agreements", "TEXT DEFAULT ''")
     _ensure_column(conn, "outbox_queue", "status", "TEXT DEFAULT 'pending'")
+    _ensure_column(conn, "messages", "wa_message_id", "TEXT DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_wa_msgid ON messages(platform, chat_id, wa_message_id)")
 
     defaults = {
         "user_name": "Семён Викторович",
@@ -602,14 +618,14 @@ def unmark_update(key):
 # =============================================================================
 # MEMORY / HISTORY / SEARCH
 # =============================================================================
-def log_message(platform, chat_id, sender_name, direction, text):
+def log_message(platform, chat_id, sender_name, direction, text, wa_message_id=""):
     with db() as conn:
         conn.execute(
             """
-            INSERT INTO messages(platform,chat_id,sender_name,direction,text,created_at)
-            VALUES(?,?,?,?,?,?)
+            INSERT INTO messages(platform,chat_id,sender_name,direction,text,created_at,wa_message_id)
+            VALUES(?,?,?,?,?,?,?)
             """,
-            (platform, str(chat_id), sender_name or "", direction, (text or "")[:12000], now_iso()),
+            (platform, str(chat_id), sender_name or "", direction, (text or "")[:12000], now_iso(), str(wa_message_id or "")[:128]),
         )
 
 
@@ -667,6 +683,44 @@ def get_all_knowledge(limit=150):
     with db(_backup=False) as conn:
         return conn.execute("SELECT id,fact,created_at FROM knowledge ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
+
+
+def auto_remember_from_text(text, platform="telegram", chat_id="", sender_name=""):
+    raw = (text or "").strip()
+    if len(raw) < 8 or raw.startswith("/"):
+        return 0
+    low = raw.lower()
+    if low.startswith(("обучаю", "правило", "запомни", "сохрани контакт", "запиши контакт", "добавь контакт")):
+        return 0
+    markers = (
+        "предпочитаю", "не люблю", "всегда ", "никогда ", "мой стиль", "моя манера",
+        "жена ", "муж ", "мама ", "папа ", "сын ", "дочь ", "работаю ", "живу ",
+        "график ", "по пятницам", "по понедельникам", "оплата ", "стоимость ",
+        "важно:", "учти что", "имейте в виду", "имей в виду", "напоминаю что",
+    )
+    if not any(m in low for m in markers):
+        return 0
+    if raw.endswith("?") and len(raw) < 60:
+        return 0
+    fact = f"[{platform}] {sender_name or chat_id}: {raw[:400]}".strip()
+    return 1 if add_knowledge(fact) else 0
+
+
+def knowledge_context_smart(query="", limit=80):
+    rows = get_all_knowledge(250)
+    if not rows:
+        return "Пока нет."
+    q_tokens = [t.lower() for t in re.findall(r"[а-яёa-z0-9]{3,}", query or "")]
+    if not q_tokens:
+        return "\n".join(f"- {r['fact']}" for r in rows[:limit])
+    scored = []
+    for idx, r in enumerate(rows):
+        fl = r["fact"].lower()
+        score = sum(1 for t in q_tokens if t in fl)
+        scored.append((score, -idx, r["fact"]))
+    scored.sort(reverse=True)
+    top = [f"- {fact}" for _, _, fact in scored[:limit]]
+    return "\n".join(top) if top else "Пока нет."
 
 def knowledge_context(limit=60):
     return "\n".join(f"- {r['fact']}" for r in get_all_knowledge(limit)) or "Пока нет."
@@ -1949,7 +2003,7 @@ def _download_wa_media(url, max_bytes=MAX_FILE_BYTES):
             socket.create_connection((safe_ips[0], port), timeout=10),
             server_hostname=host,
         )
-        conn.request("GET", path_and_query, headers={"Host": host, "User-Agent": "Nikol-Assistant/3.5"})
+        conn.request("GET", path_and_query, headers={"Host": host, "User-Agent": "Nikol-Assistant/3.9-v23"})
         resp = conn.getresponse()
         if resp.status != 200:
             return b""
@@ -2027,7 +2081,17 @@ def wa_send_message(chat_id, text, _allow_queue=True):
     try:
         r = _request_with_retry("POST", green_url("sendMessage"), retries=2, timeout=(6, 30), json={"chatId": cid, "message": str(text)[:4000]})
         if r.status_code == 200:
-            log_message("whatsapp", cid, "Николь", "out", text)
+            msg_id = ""
+            try:
+                resp_json = r.json() if r.content else {}
+                msg_id = str((resp_json or {}).get("idMessage") or "").strip()
+            except Exception:
+                msg_id = ""
+            log_message("whatsapp", cid, "Николь", "out", text, wa_message_id=msg_id)
+            try:
+                record_wa_outbox_send(cid, text, msg_id)
+            except Exception as exc:
+                print("[WA outbox log]", repr(exc))
             return True, "ok"
         err = f"Green-API {r.status_code}: {r.text[:250]}"
         if r.status_code in (401, 402, 403):
@@ -2062,6 +2126,241 @@ def wa_send_file(chat_id, content, filename, caption=""):
         return (True, "ok") if r.status_code == 200 else (False, f"Green-API {r.status_code}")
     except requests.RequestException as exc:
         return False, str(exc)
+
+
+
+def wa_delete_message(chat_id, message_id, only_sender=False):
+    """Удаляет отправленное ботом сообщение в WhatsApp через Green-API deleteMessage."""
+    if not wa_is_configured():
+        return False, "Green-API не настроен."
+    cid = normalize_wa_chat_id(chat_id)
+    msg_id = (message_id or "").strip()
+    if not cid or cid.endswith("@g.us"):
+        return False, "Некорректный личный чат WA."
+    if not msg_id:
+        return False, "Не найден idMessage для удаления."
+    try:
+        r = _request_with_retry(
+            "POST",
+            green_url("deleteMessage"),
+            retries=1,
+            timeout=(6, 20),
+            json={"chatId": cid, "idMessage": msg_id, "onlySender": bool(only_sender)},
+        )
+        if r.status_code == 200:
+            with db() as conn:
+                conn.execute(
+                    "UPDATE messages SET text='[удалено по запросу владельца]' WHERE platform='whatsapp' AND wa_message_id=?",
+                    (msg_id,),
+                )
+            return True, "ok"
+        return False, f"Green-API {r.status_code}: {r.text[:200]}"
+    except requests.RequestException as exc:
+        return False, str(exc)
+
+
+def record_wa_outbox_send(chat_id, text, wa_message_id=""):
+    """Записывает исходящее сообщение бота в хронологический журнал (1-й, 2-й, 3-й получатель)."""
+    cid = normalize_wa_chat_id(chat_id) or str(chat_id or "").strip()
+    if not cid:
+        return
+    label = contact_label(cid, cid)
+    with db(_backup=False) as conn:
+        next_seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM wa_outbox_log").fetchone()[0]) or 1
+        conn.execute(
+            """
+            INSERT INTO wa_outbox_log(seq, chat_id, contact_name, text, wa_message_id, status, created_at)
+            VALUES(?,?,?,?,?,'sent',?)
+            """,
+            (int(next_seq), cid, label, (text or "")[:4000], str(wa_message_id or "")[:128], now_iso()),
+        )
+
+
+def _parse_ordinal_index(text):
+    """Распознаёт порядковый номер из русской фразы: первому->1, второму->2, третьему->3, последнему->-1."""
+    s = (text or "").strip().lower()
+    if not s:
+        return None
+    ordinal_map = {
+        "перв": 1, "1-м": 1, "1му": 1, "1ом": 1,
+        "втор": 2, "2-м": 2, "2му": 2, "2ом": 2,
+        "трет": 3, "3-м": 3, "3му": 3, "3ем": 3,
+        "четверт": 4, "четвёрт": 4, "4-м": 4, "4му": 4, "4ом": 4,
+        "пят": 5, "5-м": 5, "5му": 5, "5ом": 5,
+        "шест": 6, "6-м": 6, "6му": 6, "6ом": 6,
+        "седьм": 7, "7-м": 7, "7му": 7, "7ом": 7,
+        "восьм": 8, "8-м": 8, "8му": 8, "8ом": 8,
+        "девят": 9, "9-м": 9, "9му": 9, "9ом": 9,
+        "десят": 10, "10-м": 10, "10му": 10, "10ом": 10,
+        "последн": -1, "крайн": -1,
+    }
+    for k, idx in ordinal_map.items():
+        if re.search(rf"\b{re.escape(k)}[а-яё]*\b", s):
+            return idx
+    m_num = re.search(r"(?:№|#)?\s*(\d{1,2})\s*(?:-?(?:му|м|ом|ем|й|го))?\b", s)
+    if m_num:
+        return int(m_num.group(1))
+    return None
+
+
+def get_recent_wa_send_batches(limit_chats=10):
+    """Возвращает последние уникальные чаты, куда бот отправлял сообщения, в порядке отправки (1-й, 2-й, 3-й...)."""
+    with db(_backup=False) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, seq, chat_id, contact_name, text, wa_message_id, status, created_at
+            FROM wa_outbox_log
+            ORDER BY id DESC LIMIT 120
+            """
+        ).fetchall()
+    seen = set()
+    ordered_rev = []
+    for r in rows:
+        cid = normalize_wa_chat_id(r["chat_id"]) or r["chat_id"]
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ordered_rev.append(dict(r))
+        if len(ordered_rev) >= limit_chats:
+            break
+    ordered_rev.reverse()
+    return ordered_rev
+
+
+def delete_wa_bot_message_by_ordinal(ordinal, query=""):
+    """Удаляет сообщение в WA по порядковому номеру отправки (1=первому, 2=второму, 3=третьему, -1=последнему)."""
+    batches = get_recent_wa_send_batches(limit_chats=20)
+    if not batches:
+        return 0, ["Не нашла историю исходящих сообщений бота в WhatsApp."]
+    if ordinal == -1:
+        chosen = batches[-1]
+    else:
+        if ordinal < 1 or ordinal > len(batches):
+            summary = "; ".join(
+                f"{i+1}) {contact_label(b['chat_id'], b['contact_name'] or b['chat_id'])}"
+                for i, b in enumerate(batches)
+            )
+            return 0, [f"Всего в последней серии отправок {len(batches)} чат(а/ов): {summary}."]
+        chosen = batches[ordinal - 1]
+
+    cid = chosen["chat_id"]
+    label = contact_label(cid, chosen.get("contact_name") or cid)
+    aliases = resolve_wa_chat_aliases(cid)
+    q_pat = f"%{_escape_like((query or '').strip().lower())}%" if query else ""
+
+    with db(_backup=False) as conn:
+        if q_pat:
+            ph = ",".join("?" for _ in aliases)
+            row = conn.execute(
+                f"""
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                  AND chat_id IN ({ph}) AND lower(text) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (*aliases, q_pat),
+            ).fetchone()
+        else:
+            ph = ",".join("?" for _ in aliases)
+            row = conn.execute(
+                f"""
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                  AND chat_id IN ({ph})
+                ORDER BY id DESC LIMIT 1
+                """,
+                (*aliases,),
+            ).fetchone()
+
+    msg_id = (row["wa_message_id"] if row else "") or (chosen.get("wa_message_id") or "")
+    msg_text = (row["text"] if row else "") or (chosen.get("text") or "")
+    if not msg_id:
+        return 0, [f"У {label} (№{ordinal if ordinal > 0 else 'последний'}) не сохранён idMessage для удаления."]
+
+    ok, err = wa_delete_message(cid, msg_id)
+    if ok:
+        with db(_backup=False) as conn:
+            conn.execute("UPDATE wa_outbox_log SET status='deleted' WHERE wa_message_id=?", (msg_id,))
+        pos_label = "последнему" if ordinal == -1 else f"{ordinal}-му"
+        return 1, [f"🗑️ Удалено сообщение {pos_label} ({label}): «{msg_text[:90]}»"]
+    return 0, [f"⚠️ Не удалось удалить у {label}: {err}"]
+
+
+def delete_last_wa_bot_messages(target="", count=1, query="", ordinal=None):
+    """Находит исходящие сообщения бота в WA по порядковому номеру, контакту/чату или тексту и удаляет их."""
+    if ordinal is not None:
+        return delete_wa_bot_message_by_ordinal(int(ordinal), query=query)
+
+    parsed_ord = _parse_ordinal_index(target)
+    if parsed_ord is not None and not normalize_wa_chat_id(target):
+        return delete_wa_bot_message_by_ordinal(parsed_ord, query=query)
+
+    count = max(1, min(int(count or 1), 10))
+    cid = ""
+    if target and not is_all_chats_target(target):
+        resolved, err = resolve_contact_chat(target)
+        if err or not resolved or resolved == "all":
+            return 0, [err or f"Не нашла контакт «{target}»."]
+        cid = resolved
+    aliases = resolve_wa_chat_aliases(cid) if cid else []
+    q_pat = f"%{_escape_like((query or '').strip().lower())}%" if query else ""
+    with db(_backup=False) as conn:
+        if aliases and q_pat:
+            ph = ",".join("?" for _ in aliases)
+            rows = conn.execute(
+                f"""
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                  AND chat_id IN ({ph}) AND lower(text) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT ?
+                """,
+                (*aliases, q_pat, count),
+            ).fetchall()
+        elif aliases:
+            ph = ",".join("?" for _ in aliases)
+            rows = conn.execute(
+                f"""
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                  AND chat_id IN ({ph})
+                ORDER BY id DESC LIMIT ?
+                """,
+                (*aliases, count),
+            ).fetchall()
+        elif q_pat:
+            rows = conn.execute(
+                """
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                  AND lower(text) LIKE ? ESCAPE '\\'
+                ORDER BY id DESC LIMIT ?
+                """,
+                (q_pat, count),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, chat_id, text, wa_message_id FROM messages
+                WHERE platform='whatsapp' AND direction='out' AND wa_message_id != ''
+                ORDER BY id DESC LIMIT ?
+                """,
+                (count,),
+            ).fetchall()
+    if not rows:
+        return 0, ["Не нашла отправленных ботом сообщений с ID для удаления."]
+    deleted = 0
+    details = []
+    for r in rows:
+        ok, err = wa_delete_message(r["chat_id"], r["wa_message_id"])
+        label = contact_label(r["chat_id"], r["chat_id"])
+        if ok:
+            deleted += 1
+            with db(_backup=False) as conn:
+                conn.execute("UPDATE wa_outbox_log SET status='deleted' WHERE wa_message_id=?", (r["wa_message_id"],))
+            details.append(f"🗑️ Удалено у {label}: «{(r['text'] or '')[:80]}»")
+        else:
+            details.append(f"⚠️ Не удалось удалить у {label}: {err}")
+    return deleted, details
 
 
 def wa_get_contact_info(chat_id):
@@ -2170,7 +2469,7 @@ def wa_sync_contacts_and_messages(minutes=10080, force=False):
                         or f"[{md.get('typeMessage', 'медиа')}]"
                     )
                     if body:
-                        log_message("whatsapp", cid, label, "in", body)
+                        log_message("whatsapp", cid, label, "in", body, wa_message_id=msg_id)
                         synced_messages += 1
                 messages_ok = True
         except Exception as exc:
@@ -2320,7 +2619,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
     name = get_setting("assistant_name", "Николь")
     user = get_setting("user_name", "Семён Викторович")
     style = get_setting("tg_style" if platform == "telegram" else "wa_style", "живой и деловой")
-    facts = knowledge_context(60)
+    facts = knowledge_context_smart(f'{platform} {chat_id} {contact_name}', limit=80)
     tasks = active_tasks_context()
     now_local = owner_now().strftime("%Y-%m-%d %H:%M (UTC+5)")
     lines = [
@@ -2339,8 +2638,9 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             'Для управления глобальным доступом WA: [WA_DELEGATE: {"target":"all или имя/номер","enable":true}]',
             'Для дополнительного указания по активному поручению: [WA_GUIDE: {"target":"имя или номер","instruction":"что уточнить"}]',
             'Для остановки поручения: [WA_STOP: {"target":"имя или номер"}]',
+            'Для удаления отправленного ботом сообщения в WA: [DELETE_WA_MSG: {"target":"имя, номер или роль","ordinal":2,"count":1,"query":"фрагмент (опционально)"}] (ordinal: 1=первому, 2=второму, 3=третьему, -1=последнему)',
             'КРИТИЧНО ДЛЯ WHATSAPP: если владелец просит написать, спросить, передать или уточнить что-то у контакта/роли (например, «напиши жене», «спроси у неё», «передай маме»), НИКОГДА не пиши текст сообщения в Telegram как обычный ответ и НЕ проси подтверждения. Сразу выводи [WA_TASK: {"target":"роль или имя/номер","goal":"суть","rules":"стиль/ограничения"}] (если нужен диалог и ответы) или [SEND_WA_NOW: {"to":"роль или имя/номер","text":"текст"}] (если разовое), а в тексте ответа в Telegram оставь только короткое подтверждение без самого сообщения.',
-            'Для прямой отправки в WhatsApp без лишних подтверждений используй: [SEND_WA_NOW: {"to":"имя, роль или номер","text":"текст"}]',
+            'Для прямой отправки в WhatsApp без лишних подтверждений используй: [SEND_WA_NOW: {"to":"имя, роль или номер","text":"смысл обращения — бот сам допишет сообщение от лица владельца"}]',
             'Тег [SEND_WA: {"to":"имя или номер","text":"текст"}] используй только если владелец сам попросил черновик/проверку.',
             'Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.',
             "НИКОГДА не пиши в ответе в Telegram фразы вроде «Отправлено в WA», «Отправила ... сообщение» и не дублируй текст отправленного сообщения, если он уже ушёл через тег.",
@@ -2356,10 +2656,10 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для полной замены нижней клавиатуры: [SET_KEYBOARD: [[\"Кнопка 1\",\"Кнопка 2\"],[\"Кнопка 3\"]] | reset | hidden].",
             "Для добавления любого числа кнопок к текущей нижней клавиатуре: [ADD_KEYBOARD_BUTTONS: [\"Кнопка 1\",\"Кнопка 2\",\"Кнопка 3\"]].",
             "Для удаления кнопок из нижней клавиатуры: [REMOVE_KEYBOARD_BUTTONS: [\"Кнопка 1\"]].",
-            "Не обещай в тексте добавление кнопок, если не вывел соответствующий тег управления клавиатурой.",
+            "Telegram ПОЛНОСТЬЮ поддерживает нижнюю клавиатуру и кнопки. Никогда не говори, что кнопки в Telegram невозможны. Не обещай в тексте добавление кнопок, если не вывел соответствующий тег управления клавиатурой.",
             "Для учёта финансов: [FINANCE: income|expense :: сумма :: валюта :: категория :: заметка].",
             "Для генерации картинки: [GEN_IMAGE: промпт]. Для файла: [GEN_DOC: имя.csv|txt|md|html :: текст].",
-            "При прямом поручении «напиши ...» передавай текст/вопрос от лица владельца, не отвечай за собеседника.",
+            "При прямом поручении «напиши/спроси ...» бери контекст обращения и манеру владельца, а остальное доформулируй сама от его лица; не отвечай за собеседника.",
             "Не дублируй статус отправки в тексте, если используешь [SEND_WA_NOW:] или [WA_TASK:].",
         ]
     else:
@@ -2483,7 +2783,7 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
         else ""
     )
     first_ctx = "Это первое сообщение в чате." if is_first_time else "Продолжение диалога."
-    extra = f"{first_ctx} {task_ctx}\nПриоритетные правила WA:\n{knowledge_context(25)}\nСтиль WA: {get_setting('wa_style', '')}"
+    extra = f"{first_ctx} {task_ctx}\nПриоритетные правила WA:\n{knowledge_context_smart(f'{chat_id} {sender_name} {incoming_text}', limit=50)}\nСтиль WA: {get_setting('wa_style', '')}"
     return ask_ai("whatsapp", chat_id, incoming_text, image_b64=image_b64, allow_web=True, extra_context=extra, contact_name=sender_name)
 
 
@@ -2547,18 +2847,17 @@ def openai_tts(text):
 # TAGS / ACTIONS / ANALYTICS / BROADCAST
 # =============================================================================
 _TAG_NAMES = (
-    "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "SET_CONTACT_STYLE",
-    "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "WA_TASK", "WA_DELEGATE",
-    "WA_GUIDE", "WA_STOP", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
+    "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "ADD_KEYBOARD_BUTTONS", "REMOVE_KEYBOARD_BUTTONS",
+    "SET_CONTACT_STYLE", "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "WA_TASK", "WA_DELEGATE",
+    "WA_GUIDE", "WA_STOP", "DELETE_WA_MSG", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
     "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_DOC", "BUTTONS",
 )
 _WA_ALLOWED_TAG_NAMES = ("GEN_IMAGE", "GEN_DOC")
 
 TAG_HEADER_RE = re.compile(
     r"\[(" + "|".join(_TAG_NAMES) + r")\s*:\s*",
+    re.I,
 )
-WA_DONE_RE = re.compile(r"\[WA_TASK_DONE\s*:\s*([\s\S]*?)\]")
-WA_NEED_OWNER_RE = re.compile(r"\[WA_NEED_OWNER\s*:\s*([\s\S]*?)\]")
 
 
 def extract_tags_balanced(text, allowed_tags=None):
@@ -2570,7 +2869,7 @@ def extract_tags_balanced(text, allowed_tags=None):
         m = TAG_HEADER_RE.search(src, pos)
         if not m:
             break
-        tag = m.group(1)
+        tag = m.group(1).upper()
         idx = m.end()
         depth = 1
         in_str = False
@@ -2744,6 +3043,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     notes.append(f"Нижняя клавиатура обновлена (кнопок: {total_btns}, рядов: {len(rows)}).")
         elif tag == "ADD_KEYBOARD_BUTTONS":
             obj = parse_json_tag(payload)
+            if obj is None and payload.strip():
+                obj = [x.strip().strip('"').strip("'") for x in re.split(r"[,;\n]+", payload.strip().strip("[]")) if x.strip()]
             new_rows = _normalize_keyboard_rows(obj)
             if not new_rows:
                 notes.append("Не удалось разобрать список кнопок для добавления.")
@@ -2833,11 +3134,13 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             obj = parse_json_tag(payload) or {}
             raw_target = obj.get("to") or obj.get("target") or obj.get("phone") or ""
             cid, err = resolve_contact_chat(raw_target)
-            msg = (obj.get("text") or "").strip()
+            raw_msg = (obj.get("text") or obj.get("goal") or "").strip()
+            rules = (obj.get("rules") or "").strip()
             if err:
                 notes.append(f"Не отправила в WhatsApp: {err}")
-            elif cid and msg:
+            elif cid and raw_msg:
                 label = contact_label(cid, raw_target)
+                msg = _compose_wa_outgoing_message(cid, label, raw_msg, rules=rules, is_direct_send=True) or raw_msg
                 ok, res = wa_send_humanlike(cid, msg, delay_override=0.0)
                 if ok:
                     notes.append(f"✅ Отправлено в WA ({label}).")
@@ -2869,14 +3172,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 label = contact_label(cid, target)
                 set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
                 task_id = create_wa_task(cid, label, goal, rules)
-                opening = (obj.get("opening_message") or "").strip()
-                if not opening:
-                    prompt = (
-                        f"Сформулируй первое сообщение в WhatsApp для {label}. Цель: {goal}. "
-                        f"Правила: {rules or 'передавай смысл точно от лица владельца'}. Только текст сообщения."
-                    )
-                    opening, _ = ask_ai("whatsapp", cid, prompt, allow_web=False, contact_name=label)
-                    opening = _sanitize_wa_reply_leakage(opening)
+                seed_intent = (obj.get("opening_message") or goal).strip()
+                opening = _compose_wa_outgoing_message(cid, label, seed_intent, rules=rules, is_direct_send=False)
                 if opening:
                     ok, res = wa_send_humanlike(cid, opening, delay_override=0.0)
                     notes.append(f"Поручение #{task_id} запущено ({label}): отправлено." if ok else f"Поручение #{task_id}: ошибка {res}")
@@ -2920,6 +3217,22 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     stopped = cancel_wa_task(cid)
                     set_wa_chat_delegated(cid, False)
                     notes.append(f"Поручение с {contact_label(cid, target)} остановлено ({stopped}).")
+        elif tag == "DELETE_WA_MSG":
+            obj = parse_json_tag(payload) or {}
+            target = str(obj.get("target") or obj.get("to") or "").strip()
+            try:
+                cnt = int(obj.get("count") or 1)
+            except (TypeError, ValueError):
+                cnt = 1
+            q = str(obj.get("query") or obj.get("text") or "").strip()
+            ord_val = obj.get("ordinal")
+            if ord_val is not None:
+                try:
+                    ord_val = int(ord_val)
+                except (TypeError, ValueError):
+                    ord_val = None
+            deleted, details = delete_last_wa_bot_messages(target=target, count=cnt, query=q, ordinal=ord_val)
+            notes.extend(details or [f"Удалено сообщений: {deleted}."])
         elif tag == "REMIND":
             obj = parse_json_tag(payload) or {}
             mins = float(obj.get("minutes") or 1)
@@ -2930,7 +3243,10 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
         elif tag == "ADD_SCHEDULE":
             obj = parse_json_tag(payload) or {}
             st = str(obj.get("student") or "").strip()
-            wd = int(obj.get("weekday", 0))
+            try:
+                wd = int(obj.get("weekday", 0))
+            except (TypeError, ValueError):
+                wd = 0
             ts = str(obj.get("time") or "10:00").strip()
             if st:
                 add_schedule_entry(st, wd, ts, contact_chat_id=obj.get("phone", ""), fee_amount=obj.get("fee", 0), currency=obj.get("currency", "KZT"), note=obj.get("note", ""))
@@ -2938,7 +3254,10 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
         elif tag == "MARK_PAID":
             obj = parse_json_tag(payload) or {}
             st = str(obj.get("student") or "").strip()
-            amt = float(obj.get("amount") or 0)
+            try:
+                amt = float(obj.get("amount") or 0)
+            except (TypeError, ValueError):
+                amt = 0.0
             curr = str(obj.get("currency") or "KZT").strip()
             if st:
                 with db() as conn:
@@ -3044,7 +3363,6 @@ def export_contacts_csv():
 # =============================================================================
 def handle_command(chat_id, text):
     cmd = text.strip()
-    set_setting(f"tg_edit_draft_id:{chat_id}", "")
     low = cmd.lower()
     if low in ("/start", "/menu"):
         tg_send_text(chat_id, "Николь на связи. Управляй мной в свободной форме, голосом, фото или файлами.", keyboard=True)
@@ -3124,6 +3442,11 @@ def handle_command(chat_id, text):
         n = remove_knowledge_by_query(cmd[8:].strip())
         tg_send_text(chat_id, f"🗑️ Удалено: {n}", keyboard=True)
         return True
+    if low == "/del_wa" or low.startswith("/del_wa "):
+        arg = cmd[7:].strip()
+        deleted, details = delete_last_wa_bot_messages(target=arg, count=1)
+        tg_send_text(chat_id, "\n".join(details) if details else f"Удалено: {deleted}", keyboard=True)
+        return True
     return False
 
 
@@ -3198,6 +3521,37 @@ def _extract_wa_target_from_owner_text(text):
     return "", ""
 
 
+
+def _compose_wa_outgoing_message(cid, label, intent_text, rules="", is_direct_send=False):
+    c_style = get_contact_style(cid, label) or {}
+    style_parts = []
+    if c_style.get("salutation"):
+        style_parts.append(f"обращение в духе «{c_style['salutation']}»")
+    if c_style.get("tone"):
+        style_parts.append(f"тон: {c_style['tone']}")
+    if rules:
+        style_parts.append(f"правила: {rules}")
+    style_line = "; ".join(style_parts) if style_parts else f"манера владельца ({get_setting('wa_style', 'живой, естественный')})"
+    mode_line = (
+        "Это стартовое сообщение по поручению с последующим диалогом."
+        if not is_direct_send
+        else "Это разовое сообщение от лица владельца."
+    )
+    prompt = (
+        f"Смысл обращения от владельца: «{(intent_text or '').strip()}».\n"
+        f"Манера речи и стиль: {style_line}.\n"
+        f"{mode_line}\n"
+        f"Не копируй фразу владельца дословно и не оставляй её в виде сухого шаблона: "
+        f"возьми только суть обращения и манеру, а остальное (живое начало, уточнения, тёплые детали, "
+        f"естественное завершение) допиши сама от лица владельца. "
+        f"Выведи ТОЛЬКО готовый текст сообщения для {label}, без кавычек, пояснений и обращений к владельцу."
+    )
+    msg_text, err = ask_ai("whatsapp", cid, prompt, allow_web=False, contact_name=label)
+    if err or not msg_text:
+        return ""
+    return _sanitize_wa_reply_leakage(msg_text).strip().strip("«»\"")
+
+
 def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
     raw = (owner_text or "").strip()
     if not raw or not _WA_DIRECT_INTENT_RE.match(raw):
@@ -3212,18 +3566,9 @@ def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
     # Always start/update active wa_task for "спроси / узнай / уточни" so replies are handled
     is_question = bool(re.search(r"\b(?:спроси|узнай|уточни|проверь|поинтересуйся)\b", raw.lower()))
     c_style = get_contact_style(cid, label) or {}
-    style_hint = ""
-    if c_style.get("salutation"):
-        style_hint += f" Обращение: {c_style['salutation']}."
-    if c_style.get("tone"):
-        style_hint += f" Тон: {c_style['tone']}."
-    gen_prompt = (
-        f"Сформулируй сообщение в WhatsApp для {label} по поручению владельца: «{raw}».{style_hint} "
-        f"Пиши только текст сообщения от лица владельца, без пояснений и без обращения к владельцу."
-    )
-    msg_text, err = ask_ai("whatsapp", cid, gen_prompt, allow_web=False, contact_name=label)
-    msg_text = _sanitize_wa_reply_leakage(msg_text)
-    if err or not msg_text:
+    rules_hint = f"обращение: {c_style['salutation']}" if c_style.get("salutation") else ""
+    msg_text = _compose_wa_outgoing_message(cid, label, raw, rules=rules_hint, is_direct_send=not is_question)
+    if not msg_text:
         return False, ""
     set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
     if is_question:
@@ -3252,6 +3597,7 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
     log_message("telegram", chat_id, sender_name, "in", text or "[фото]")
     if text:
         log_owner_command(chat_id, text)
+        auto_remember_from_text(text, platform="telegram", chat_id=chat_id, sender_name=sender_name)
         m_learn = re.match(r"^(?:обучаю|правило|запомни как правило|запомни что)\s*[:\-]?\s*(.+)$", text.strip(), re.I | re.S)
         if m_learn:
             fact = m_learn.group(1).strip()
@@ -3259,6 +3605,21 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
                 tg_send_text(chat_id, f"🧠 Приняла в обучение: {fact}", keyboard=True)
                 return
         if _handle_owner_delegation_intent(chat_id, text):
+            return
+        m_del_wa = re.match(
+            r"^(?:удали|отмени|сотри)\s+(?:сообщен(?:ие|ия)\s+)?(?:в\s+(?:wa|whatsapp|ватсап[е]?)\s*)?(?:у|для|кому)?\s*(.+)$",
+            text.strip(),
+            re.I,
+        )
+        if m_del_wa and re.search(r"\b(?:wa|whatsapp|ватсап|перв|втор|трет|четверт|четвёрт|пят|последн|крайн|отправил|сообщен)\b", text, re.I):
+            raw_cand = (m_del_wa.group(1) or "").strip()
+            raw_cand = re.sub(r"^(?:последн(?:ее|ие)\s+)?(?:сообщен(?:ие|ия)\s+)?(?:в\s+(?:wa|whatsapp|ватсап[е]?)\s*)?(?:которое\s+(?:ты\s+)?отправил[аи]?\s*)?(?:у|для|кому)?\s*", "", raw_cand, flags=re.I).strip()
+            ord_idx = _parse_ordinal_index(raw_cand)
+            if ord_idx is not None and not normalize_wa_chat_id(raw_cand) and len(raw_cand.split()) <= 2:
+                deleted, details = delete_last_wa_bot_messages(count=1, ordinal=ord_idx)
+            else:
+                deleted, details = delete_last_wa_bot_messages(target=raw_cand, count=1)
+            tg_send_text(chat_id, "\n".join(details) if details else f"Удалено: {deleted}", keyboard=True)
             return
         if re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
             saved_c = save_contact_from_text(text, platform="telegram", chat_id=chat_id, sender_name=sender_name)
@@ -3371,18 +3732,23 @@ def process_telegram_update(update):
                     tg_answer_callback(cq_id, "Отменено")
                     tg_send_text(chat_id, "❌ Рассылка отменена.", keyboard=True)
                     return
-                items = json.loads(b["items_json"] or "[]")
-                sent_cnt = 0
-                for it in items:
-                    if not is_wa_global_enabled():
-                        break
-                    ok, _ = wa_send_humanlike(it.get("chat_id", ""), it.get("message", ""), delay_override=1.2)
-                    if ok:
-                        sent_cnt += 1
                 with db(_backup=False) as conn:
-                    conn.execute("UPDATE pending_broadcasts SET status='sent' WHERE id=?", (b["id"],))
-                tg_answer_callback(cq_id, "Разослано")
-                tg_send_text(chat_id, f"✅ Рассылка завершена: отправлено {sent_cnt} из {len(items)}.", keyboard=True)
+                    conn.execute("UPDATE pending_broadcasts SET status='sending' WHERE id=?", (b["id"],))
+                tg_answer_callback(cq_id, "Запущено")
+                tg_send_text(chat_id, "📣 Рассылка запущена в фоне...", keyboard=True)
+                def _run_bcast(bid, b_chat_id, items_raw):
+                    items_local = json.loads(items_raw or "[]")
+                    sent_cnt = 0
+                    for it in items_local:
+                        if not is_wa_global_enabled():
+                            break
+                        ok, _ = wa_send_humanlike(it.get("chat_id", ""), it.get("message", ""), delay_override=1.2)
+                        if ok:
+                            sent_cnt += 1
+                    with db(_backup=False) as conn:
+                        conn.execute("UPDATE pending_broadcasts SET status='sent' WHERE id=?", (bid,))
+                    tg_send_text(b_chat_id, f"✅ Рассылка завершена: отправлено {sent_cnt} из {len(items_local)}.", keyboard=True)
+                threading.Thread(target=_run_bcast, args=(b["id"], chat_id, b["items_json"]), daemon=True).start()
                 return
             if data.startswith(("st_done:", "st_fail:", "st_snooze:")):
                 action, etype, eid = data.split(":", 2)
@@ -3936,6 +4302,7 @@ def run_polling():
 def _bootstrap_runtime():
     if os.getenv("SKIP_DB_BOOTSTRAP", "0") == "1":
         return
+    init_db()
     if acquire_lease("db_bootstrap", ttl_seconds=30):
         try:
             restore_latest_backup_if_needed()
@@ -3943,8 +4310,6 @@ def _bootstrap_runtime():
             maybe_backup_database(force=True)
         finally:
             release_lease("db_bootstrap")
-    else:
-        init_db()
     atexit.register(lambda: maybe_backup_database(force=True))
     atexit.register(_shutdown_executor)
     _start_background_loops()
@@ -3961,6 +4326,7 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
 
 
 
