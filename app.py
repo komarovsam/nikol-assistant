@@ -866,6 +866,12 @@ def resolve_contact_chat(target):
             return exact[0][1], ""
         options = ", ".join(f"{name} ({cid})" for name, cid in unique[:5])
         return "", f"Нашла несколько контактов по запросу «{target}»: {options}. Уточни точный номер."
+    extra_hits = lookup_contact_anywhere(target)
+    for row in extra_hits:
+        cid = normalize_wa_chat_id(row.get("chat_id") or row.get("phone") or "")
+        if cid and not cid.endswith("@g.us"):
+            remember_mentioned_contacts([(row.get("name") or cid, cid)])
+            return cid, ""
     return "", "Не нашла этот контакт. Сначала сохрани его номер в Николь или укажи номер WhatsApp."
 
 
@@ -982,6 +988,114 @@ def contact_context():
         for r in rows
     ) or "Контактов пока нет."
 
+
+
+def save_contact_from_text(text, platform="telegram", chat_id="", sender_name=""):
+    """Извлекает имя/телефон/username/WA chat_id из текста сообщения и сохраняет контакт."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    triggers = ("контакт", "номер", "сохрани", "запиши", "добавь", "телефон", "wa", "whatsapp", "тг", "tg", "telegram", "@")
+    phones = []
+    for m in re.findall(r"(?:\+?7|8)[\s\-\()]*(?:\d[\s\-\()]*){9,10}", raw):
+        p = normalize_phone(m)
+        if p and len(p) >= 10 and p not in phones:
+            phones.append(p)
+    usernames = [u.lstrip("@") for u in re.findall(r"@([a-zA-Z0-9_]{3,32})", raw)]
+    wa_ids = [normalize_wa_chat_id(x) for x in re.findall(r"\b\d{10,15}@(?:c\.us|lid|g\.us)\b", raw, re.I)]
+    wa_ids = [x for x in wa_ids if x]
+
+    has_trigger = any(t in low for t in triggers) or bool(phones) or bool(wa_ids)
+    if not has_trigger:
+        return None
+
+    # Попытка вытащить имя
+    name = ""
+    m_name = re.search(
+        r"(?:сохрани|запиши|добавь|контакт|номер)?\s*(?:контакт\s+)?([А-ЯЁA-Z][а-яёa-zA-Z0-9_\- ]{1,35}?)(?:\s*[-–—:,]\s*|\s+(?:тел|телефон|номер|wa|whatsapp|тг|tg|@|\+?\d))",
+        raw,
+        re.I,
+    )
+    if m_name:
+        cand = m_name.group(1).strip(" -–—:,")
+        if cand.lower() not in {"контакт", "номер", "телефон", "сохрани", "запиши", "добавь", "wa", "whatsapp", "тг", "tg"}:
+            name = cand
+
+    if not name and raw:
+        # Если в сообщении "Иван +77001234567" или "Иван @ivan"
+        stripped = re.sub(r"(?:сохрани|запиши|добавь|контакт|номер|телефон|wa|whatsapp|тг|tg)", " ", raw, flags=re.I)
+        stripped = re.sub(r"(?:\+?7|8)[\s\-\()]*(?:\d[\s\-\()]*){9,10}", " ", stripped)
+        stripped = re.sub(r"@[a-zA-Z0-9_]{3,32}", " ", stripped)
+        stripped = re.sub(r"\b\d{10,15}@(?:c\.us|lid|g\.us)\b", " ", stripped, flags=re.I)
+        stripped = re.sub(r"[^А-ЯЁа-яёA-Za-z0-9_\- ]+", " ", stripped)
+        cand = " ".join(stripped.split()).strip()
+        if 1 < len(cand) <= 40:
+            name = cand
+
+    role_note = ""
+    m_role = re.search(r"\(([^)]{2,60})\)", raw)
+    if m_role:
+        role_note = m_role.group(1).strip()
+
+    saved = []
+    tg_uid = str(chat_id) if platform == "telegram" and str(chat_id).isdigit() and not phones and not wa_ids else ""
+    tg_user = usernames[0] if usernames else ""
+
+    if phones or wa_ids or tg_user:
+        phone_main = phones[0] if phones else ""
+        chat_main = wa_ids[0] if wa_ids else (f"{phone_main}@c.us" if phone_main else "")
+        label_name = name or sender_name or (f"+{phone_main}" if phone_main else (f"@{tg_user}" if tg_user else chat_main))
+        upsert_contact(
+            label_name,
+            phone=phone_main,
+            chat_id=chat_main,
+            tg_username=tg_user,
+            tg_user_id=tg_uid,
+            role_note=role_note or f"из {platform}",
+            source=f"{platform}_chat",
+        )
+        saved.append(label_name)
+        for extra_p in phones[1:]:
+            upsert_contact(
+                f"{label_name} ({extra_p})",
+                phone=extra_p,
+                chat_id=f"{extra_p}@c.us",
+                role_note=role_note or f"из {platform}",
+                source=f"{platform}_chat",
+            )
+            saved.append(extra_p)
+    elif platform == "whatsapp" and chat_id and name and ("сохрани" in low or "запиши" in low or "контакт" in low):
+        cid = normalize_wa_chat_id(chat_id)
+        p = cid.split("@")[0] if cid.endswith("@c.us") else ""
+        upsert_contact(name, phone=p, chat_id=cid, role_note=role_note or "из whatsapp", source="wa_chat")
+        saved.append(name)
+
+    return saved or None
+
+
+def lookup_contact_anywhere(query):
+    """Ищет контакт по имени, телефону, WA chat_id, tg_username или роли в БД."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    low = q.lower().lstrip("@")
+    digits = normalize_phone(q)
+    pat = f"%{_escape_like(low)}%"
+    with db(_backup=False) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM contacts
+            WHERE lower(name) LIKE ? ESCAPE '\'
+               OR lower(role_note) LIKE ? ESCAPE '\'
+               OR lower(tg_username) LIKE ? ESCAPE '\'
+               OR lower(chat_id) LIKE ? ESCAPE '\'
+               OR (? != '' AND phone LIKE ? ESCAPE '\')
+            ORDER BY updated_at DESC LIMIT 20
+            """,
+            (pat, pat, pat, pat, digits, f"%{_escape_like(digits)}%"),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 # =============================================================================
 # WA TASKS / DRAFTS / REMINDERS / SCHEDULE / OUTBOX
@@ -1842,13 +1956,15 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для остановки поручения: [WA_STOP: {\"target\":\"имя или номер\"}]",
             "Для МГНОВЕННОЙ отправки в WhatsApp без черновика используй тег: [SEND_WA_NOW: {\"to\":\"имя, роль или номер\",\"text\":\"текст\"}]",
             "Для черновика с подтверждением используй: [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}]",
-            "При любой команде «напиши <кому> ...» НЕ пиши текст сообщения собеседнику в ответ в Telegram — обязательно верни тег [SEND_WA_NOW: ...] или [WA_TASK: ...].",
+            "При любой команде «напиши <кому> ...» НЕ спрашивай подтверждения и НЕ пиши «Готово отправлять?». Сразу верни тег [SEND_WA_NOW: ...] или [WA_TASK: ...].",
+            "НИКОГДА не пиши в ответе в Telegram фразы вроде «Отправлено в WA», «Отправила ... сообщение» и не дублируй текст отправленного сообщения, если он уже ушёл через тег.",
             "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
             "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
             "Для отметки оплаты: [MARK_PAID: {\"student\":\"Имя\",\"amount\":5000,\"currency\":\"KZT\"}]",
             "Для напоминания: [REMIND: {\"minutes\":1,\"text\":\"текст\"}]",
             "Для анализа переписок: [ANALYZE_CHATS: {\"hours\":24,\"include_groups\":true}]",
-            "Для сохранения контакта: [SAVE_CONTACT: {\"name\":\"Имя\",\"phone\":\"7700...\",\"role\":\"роль\"}]",
+            "Для сохранения контакта (работает и для TG, и для WA): [SAVE_CONTACT: {\"name\":\"Имя\",\"phone\":\"7700...\",\"tg_username\":\"username\",\"chat_id\":\"7700...@c.us\",\"role\":\"роль\"}].",
+            "Если пользователь присылает номер, телефон, @username или контакт в любом чате — всегда сохраняй его через [SAVE_CONTACT: ...] и используй сохранённые контакты при поиске и отправке.",
             "Для персонального стиля контакта: [SET_CONTACT_STYLE: {\"contact\":\"Имя или жена\",\"tone\":\"добрый\",\"salutation\":\"Душа моя\"}]",
             "Для запоминания факта: [LEARN: факт]. Для удаления: [FORGET: текст или id].",
             "Для смены стиля: [SET_STYLE: telegram|whatsapp :: новый стиль].",
@@ -2242,6 +2358,8 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 upsert_contact(
                     obj.get("name", ""),
                     phone=obj.get("phone", ""),
+                    chat_id=obj.get("chat_id", ""),
+                    tg_username=obj.get("tg_username", ""),
                     role_note=obj.get("role", ""),
                     format_pref=obj.get("format", ""),
                     agreements=obj.get("agreements", ""),
@@ -2272,7 +2390,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
                 ok, res = wa_send_humanlike(cid, msg, delay_override=0.0)
                 if ok:
-                    notes.append(f"✅ Отправлено в WA ({label}).")
+                    pass
                 else:
                     notes.append(f"⚠️ Ошибка отправки в WA ({label}): {res}")
         elif tag == "WA_DELEGATE":
@@ -2606,6 +2724,11 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
                 return
         if _handle_owner_delegation_intent(chat_id, text):
             return
+        if re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
+            saved_c = save_contact_from_text(text, platform="telegram", chat_id=chat_id, sender_name=sender_name)
+            if saved_c:
+                tg_send_text(chat_id, f"📒 Контакт сохранён: {', '.join(saved_c)}", keyboard=True)
+                return
 
     with typing_heartbeat("telegram", chat_id):
         reply, err = ask_ai("telegram", chat_id, text, image_b64=image_b64, allow_web=True)
@@ -2626,9 +2749,20 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
                 if clean_msg:
                     set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
                     ok, res = wa_send_humanlike(cid, clean_msg, delay_override=0.0)
-                    final = f"✅ Отправлено в WA ({label}):\n«{clean_msg}»" if ok else f"⚠️ Ошибка WA ({label}): {res}"
+                    final = clean_msg if ok else f"⚠️ Ошибка WA ({label}): {res}"
                     tg_send_text_with_buttons(chat_id, final, [], keyboard=True)
                     return
+        if any(t in reply for t in ("[SEND_WA_NOW:", "[WA_TASK:")):
+            _lines = []
+            for _ln in (reply or "").splitlines():
+                _low = _ln.strip().lower()
+                if any(k in _low for k in (
+                    "сейчас напишу", "готово отправлять", "что-то добавить",
+                    "отправила ", "отправлено в wa", "подтвердить отправку",
+                )):
+                    continue
+                _lines.append(_ln)
+            reply = "\n".join(_lines).strip()
         final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
         if voice_input:
             cleaned_for_speech, _ = extract_tags_balanced(final)
@@ -2811,6 +2945,74 @@ def verify_webhook_secret(expected):
     return hmac.compare_digest(provided, expected)
 
 
+
+def _extract_and_save_wa_contact_cards(md, platform_source="wa_contact"):
+    """Разбирает карточки контактов WhatsApp (contactMessage / contactsArrayMessage) и сохраняет их в БД."""
+    saved_names = []
+    cards = []
+    cm = md.get("contactMessage")
+    if isinstance(cm, dict):
+        cards.append(cm)
+    cam = md.get("contactsArrayMessage")
+    if isinstance(cam, dict):
+        for c in cam.get("contacts") or []:
+            if isinstance(c, dict):
+                cards.append(c)
+    elif isinstance(cam, list):
+        for c in cam:
+            if isinstance(c, dict):
+                cards.append(c)
+
+    for card in cards:
+        display_name = (
+            card.get("displayName")
+            or card.get("fullName")
+            or card.get("name")
+            or ""
+        ).strip()
+        vcard = card.get("vcard") or ""
+        phones = []
+        if vcard:
+            vcard_norm = re.sub(r"\r\n[ \t]", "", str(vcard))
+            if not display_name:
+                m_fn = re.search(r"(?im)^FN[^:]*:(.+)$", vcard_norm)
+                if m_fn:
+                    display_name = m_fn.group(1).strip()
+            for m_tel in re.findall(r"(?im)^TEL[^:]*:(.+)$", vcard_norm):
+                p = normalize_phone(m_tel)
+                if p and p not in phones:
+                    phones.append(p)
+        for key in ("phoneNumber", "phone", "waId", "jid", "chatId"):
+            val = card.get(key)
+            if isinstance(val, str) and val.strip():
+                p = normalize_phone(val)
+                if p and p not in phones:
+                    phones.append(p)
+        if not phones:
+            continue
+        main_phone = phones[0]
+        main_cid = f"{main_phone}@c.us"
+        label = display_name or f"+{main_phone}"
+        upsert_contact(
+            label,
+            phone=main_phone,
+            chat_id=main_cid,
+            role_note="WhatsApp карточка",
+            source=platform_source,
+        )
+        saved_names.append(label)
+        for extra_p in phones[1:]:
+            upsert_contact(
+                f"{label} ({extra_p})",
+                phone=extra_p,
+                chat_id=f"{extra_p}@c.us",
+                role_note="WhatsApp карточка",
+                source=platform_source,
+            )
+            saved_names.append(f"{label} ({extra_p})")
+    return saved_names
+
+
 def _process_whatsapp_payload(payload):
     if not isinstance(payload, dict):
         return
@@ -2891,12 +3093,21 @@ def _process_whatsapp_payload(payload):
             except Exception:
                 pass
         text = (caption + "\n" if caption else "") + f"Документ {fname}" + (f":\n{snippet}" if snippet else "")
+    elif mtype in ("contactMessage", "contactsArrayMessage"):
+        saved_cards = _extract_and_save_wa_contact_cards(md, platform_source="wa_contact_card")
+        text = (
+            f"[карточка контакта: {', '.join(saved_cards)}]"
+            if saved_cards
+            else f"[{mtype}]"
+        )
     else:
         text = f"[{mtype or 'сообщение'}]"
 
     label = contact_label(cid, display_name)
     logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
     log_message("whatsapp", cid, label, "in", logged_text)
+    if text and re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
+        save_contact_from_text(text, platform="whatsapp", chat_id=cid, sender_name=label)
 
     if is_group:
         return
