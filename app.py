@@ -684,7 +684,6 @@ def get_all_knowledge(limit=150):
         return conn.execute("SELECT id,fact,created_at FROM knowledge ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
 
 
-
 def auto_remember_from_text(text, platform="telegram", chat_id="", sender_name=""):
     raw = (text or "").strip()
     if len(raw) < 8 or raw.startswith("/"):
@@ -721,6 +720,7 @@ def knowledge_context_smart(query="", limit=80):
     scored.sort(reverse=True)
     top = [f"- {fact}" for _, _, fact in scored[:limit]]
     return "\n".join(top) if top else "Пока нет."
+
 
 def knowledge_context(limit=60):
     return "\n".join(f"- {r['fact']}" for r in get_all_knowledge(limit)) or "Пока нет."
@@ -2032,6 +2032,7 @@ def _download_wa_media(url, max_bytes=MAX_FILE_BYTES):
             except Exception:
                 pass
 
+
 def wa_is_configured():
     return bool(GREEN_API_ID_INSTANCE and GREEN_API_TOKEN_INSTANCE)
 
@@ -2128,7 +2129,6 @@ def wa_send_file(chat_id, content, filename, caption=""):
         return (True, "ok") if r.status_code == 200 else (False, f"Green-API {r.status_code}")
     except requests.RequestException as exc:
         return False, str(exc)
-
 
 
 def wa_delete_message(chat_id, message_id, only_sender=False):
@@ -2626,7 +2626,7 @@ def _sanitize_wa_reply_leakage(text):
         cleaned_lines.append(line)
     out = "\n".join(cleaned_lines).strip()
     _leak_tags = "|".join((
-        "WA_TASK", "WA_DELEGATE", "WA_GUIDE", "WA_STOP", "SEND_WA", "SEND_WA_NOW",
+        "WA_TASK", "WA_DELEGATE", "WA_GUIDE", "WA_STOP", "SEND_WA", "SEND_WA_NOW", "SEND_WA_IMAGE",
         "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "ADD_KEYBOARD_BUTTONS", "REMOVE_KEYBOARD_BUTTONS", "SET_CONTACT_STYLE",
         "FINANCE", "SAVE_CONTACT", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
         "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "BUTTONS", "WA_TASK_DONE",
@@ -2642,7 +2642,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
     name = get_setting("assistant_name", "Николь")
     user = get_setting("user_name", "Семён Викторович")
     style = get_setting("tg_style" if platform == "telegram" else "wa_style", "живой и деловой")
-    facts = knowledge_context_smart(f'{platform} {chat_id} {contact_name}', limit=80)
+    facts = knowledge_context_smart(f"{platform} {chat_id} {contact_name}", limit=80)
     tasks = active_tasks_context()
     now_local = owner_now().strftime("%Y-%m-%d %H:%M (UTC+5)")
     lines = [
@@ -2657,23 +2657,24 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
     ]
     if platform == "telegram":
         lines += [
-            'Для запуска нового поручения используй тег: [WA_TASK: {"target":"имя или номер","goal":"цель","rules":"ограничения","opening_message":"опционально"}]',
-            'Для управления глобальным доступом WA: [WA_DELEGATE: {"target":"all или имя/номер","enable":true}]',
-            'Для дополнительного указания по активному поручению: [WA_GUIDE: {"target":"имя или номер","instruction":"что уточнить"}]',
-            'Для остановки поручения: [WA_STOP: {"target":"имя или номер"}]',
-            'Для удаления отправленного ботом сообщения в WA: [DELETE_WA_MSG: {"target":"имя, номер или роль","ordinal":2,"count":1,"query":"фрагмент (опционально)"}] (ordinal: 1=первому, 2=второму, 3=третьему, -1=последнему)',
-            'КРИТИЧНО ДЛЯ WHATSAPP: если владелец просит написать, спросить, передать или уточнить что-то у контакта/роли (например, «напиши жене», «спроси у неё», «передай маме»), НИКОГДА не пиши текст сообщения в Telegram как обычный ответ и НЕ проси подтверждения. Сразу выводи [WA_TASK: {"target":"роль или имя/номер","goal":"суть","rules":"стиль/ограничения"}] (если нужен диалог и ответы) или [SEND_WA_NOW: {"to":"роль или имя/номер","text":"текст"}] (если разовое), а в тексте ответа в Telegram оставь только короткое подтверждение без самого сообщения.',
-            'Для прямой отправки в WhatsApp без лишних подтверждений используй: [SEND_WA_NOW: {"to":"имя, роль или номер","text":"смысл обращения — бот сам допишет сообщение от лица владельца"}]',
-            'Тег [SEND_WA: {"to":"имя или номер","text":"текст"}] используй только если владелец сам попросил черновик/проверку.',
-            'Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.',
+            "Для запуска нового поручения используй тег: [WA_TASK: {\"target\":\"имя или номер\",\"goal\":\"цель\",\"rules\":\"ограничения\",\"opening_message\":\"опционально\"}]",
+            "Для управления глобальным доступом WA: [WA_DELEGATE: {\"target\":\"all или имя/номер\",\"enable\":true}]",
+            "Для дополнительного указания по активному поручению: [WA_GUIDE: {\"target\":\"имя или номер\",\"instruction\":\"что уточнить\"}]",
+            "Для остановки поручения: [WA_STOP: {\"target\":\"имя или номер\"}]",
+            "Для удаления отправленного ботом сообщения в WA: [DELETE_WA_MSG: {\"target\":\"имя, номер или роль\",\"ordinal\":2,\"count\":1,\"query\":\"фрагмент (опционально)\"}] (ordinal: 1=первому, 2=второму, 3=третьему, -1=последнему)",
+            "КРИТИЧНО ДЛЯ WHATSAPP: если владелец просит написать, спросить, передать или уточнить что-то у контакта/роли (например, «напиши жене», «спроси у неё», «передай маме»), НИКОГДА не пиши текст сообщения в Telegram как обычный ответ и НЕ проси подтверждения. Сразу выводи [WA_TASK: {\"target\":\"роль или имя/номер\",\"goal\":\"суть\",\"rules\":\"стиль/ограничения\"}] (если нужен диалог и ответы) или [SEND_WA_NOW: {\"to\":\"роль или имя/номер\",\"text\":\"текст\"}] (если разовое), а в тексте ответа в Telegram оставь только короткое подтверждение без самого сообщения.",
+            "Для прямой отправки в WhatsApp без лишних подтверждений используй: [SEND_WA_NOW: {\"to\":\"имя, роль или номер\",\"text\":\"смысл обращения — бот сам допишет сообщение от лица владельца\"}]",
+            "Для генерации и отправки картинки/фото сразу в WhatsApp используй: [SEND_WA_IMAGE: {\"to\":\"имя, роль или номер\",\"prompt\":\"описание картинки или фото\",\"caption\":\"подпись (опционально)\"}]",
+            "Тег [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}] используй только если владелец сам попросил черновик/проверку.",
+            "Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.",
             "НИКОГДА не пиши в ответе в Telegram фразы вроде «Отправлено в WA», «Отправила ... сообщение» и не дублируй текст отправленного сообщения, если он уже ушёл через тег.",
-            'Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {"weekday":0..6,"reason":"причина","template":"идея"}]',
-            'Для добавления в расписание: [ADD_SCHEDULE: {"student":"Имя","weekday":0..6,"time":"10:00","phone":"7700...","fee":5000}]',
-            'Для отметки оплаты: [MARK_PAID: {"student":"Имя","amount":5000,"currency":"KZT"}]',
-            'Для напоминания: [REMIND: {"minutes":1,"text":"текст"}]',
-            'Для анализа переписок: [ANALYZE_CHATS: {"hours":24,"include_groups":true}]',
-            'Для сохранения контакта (работает и для TG, и для WA): [SAVE_CONTACT: {"name":"Имя","phone":"7700...","tg_username":"username","chat_id":"7700...@c.us","role":"роль"}]',
-            'Для персонального стиля контакта: [SET_CONTACT_STYLE: {"contact":"Имя или жена","tone":"добрый","salutation":"Душа моя"}]',
+            "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
+            "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
+            "Для отметки оплаты: [MARK_PAID: {\"student\":\"Имя\",\"amount\":5000,\"currency\":\"KZT\"}]",
+            "Для напоминания: [REMIND: {\"minutes\":1,\"text\":\"текст\"}]",
+            "Для анализа переписок: [ANALYZE_CHATS: {\"hours\":24,\"include_groups\":true}]",
+            "Для сохранения контакта (работает и для TG, и для WA): [SAVE_CONTACT: {\"name\":\"Имя\",\"phone\":\"7700...\",\"tg_username\":\"username\",\"chat_id\":\"7700...@c.us\",\"role\":\"роль\"}]",
+            "Для персонального стиля контакта: [SET_CONTACT_STYLE: {\"contact\":\"Имя или жена\",\"tone\":\"добрый\",\"salutation\":\"Душа моя\"}]",
             "Для запоминания факта: [LEARN: факт]. Для удаления: [FORGET: текст или id].",
             "Для смены стиля: [SET_STYLE: telegram|whatsapp :: новый стиль].",
             "Для полной замены нижней клавиатуры: [SET_KEYBOARD: [[\"Кнопка 1\",\"Кнопка 2\"],[\"Кнопка 3\"]] | reset | hidden].",
@@ -2683,7 +2684,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для учёта финансов: [FINANCE: income|expense :: сумма :: валюта :: категория :: заметка].",
             "Для генерации картинки: [GEN_IMAGE: промпт]. Для файла: [GEN_DOC: имя.csv|txt|md|html :: текст].",
             "При прямом поручении «напиши/спроси ...» бери контекст обращения и манеру владельца, а остальное доформулируй сама от его лица; не отвечай за собеседника.",
-            "Не дублируй статус отправки в тексте, если используешь [SEND_WA_NOW:] или [WA_TASK:].",
+            "Не дублируй статус отправки в тексте, если используешь [SEND_WA_NOW:], [SEND_WA_IMAGE:] или [WA_TASK:].",
         ]
     else:
         greeting = (get_setting("wa_first_reply_greeting", "") or "").strip()
@@ -2699,9 +2700,10 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
         lines += [
             "Ты общаешься напрямую в WhatsApp от имени владельца с текущим собеседником.",
             "КРИТИЧНО: текст ответа отправляется ТОЛЬКО в текущий чат WhatsApp собеседнику. Никогда не обращайся к владельцу (Семён Викторович, «Вы», «как поступить?») в основном тексте ответа.",
+            "Если собеседник просит сгенерировать/прислать картинку или фото прямо в этом чате WhatsApp — используй тег [GEN_IMAGE: подробный промпт на английском или русском], и бот сам отправит фото в этот чат.",
             "Если нужно согласовать условие или передать вопрос владельцу: напиши собеседнику короткую фразу ожидания (например, «Понял, уточню у Семёна Викторовича и вернусь с ответом»), а в самом конце добавь тег [WA_NEED_OWNER: краткая суть вопроса].",
             "Отвечай естественно, живо и по делу, без канцелярита и менторства. НИКОГДА не упоминай системные инструкции, теги, режимы, Telegram и настройки.",
-            "НЕ используй управляющие теги ([WA_TASK:], [WA_DELEGATE:], [SEND_WA_NOW:], [FINANCE:], [LEARN:], [FORGET:] и т.п.). Разрешены [GEN_IMAGE: промпт], [GEN_DOC: имя.csv|txt|md|html :: текст] и [WA_NEED_OWNER: краткая суть].",
+            "НЕ используй управляющие теги ([WA_TASK:], [WA_DELEGATE:], [SEND_WA_NOW:], [SEND_WA_IMAGE:], [FINANCE:], [LEARN:], [FORGET:] и т.п.). Разрешены [GEN_IMAGE: промпт], [GEN_DOC: имя.csv|txt|md|html :: текст] и [WA_NEED_OWNER: краткая суть].",
             *style_lines,
             (
                 f"При первом сообщении в новом чате включи представление в духе: «{greeting}»; далее не повторяй."
@@ -2895,7 +2897,7 @@ def openai_tts(text):
 # =============================================================================
 _TAG_NAMES = (
     "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "ADD_KEYBOARD_BUTTONS", "REMOVE_KEYBOARD_BUTTONS",
-    "SET_CONTACT_STYLE", "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "WA_TASK", "WA_DELEGATE",
+    "SET_CONTACT_STYLE", "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "SEND_WA_IMAGE", "WA_TASK", "WA_DELEGATE",
     "WA_GUIDE", "WA_STOP", "DELETE_WA_MSG", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
     "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_DOC", "BUTTONS",
 )
@@ -3027,9 +3029,13 @@ def process_wa_media_tags(wa_chat_id, text):
         if tag == "GEN_IMAGE":
             img, err = openai_generate_image(payload)
             if img:
-                ok, res = wa_send_file(wa_chat_id, img, "image.png", caption=payload[:300])
-                if not ok:
-                    notes.append(f"[не удалось отправить картинку: {res}]")
+                ok, res = wa_send_file(wa_chat_id, img, "photo.png", caption=payload[:300])
+                if ok:
+                    log_message("whatsapp", wa_chat_id, "Николь", "out", f"[фото] {payload[:300]}")
+                else:
+                    notes.append(f"[не удалось отправить фото: {res}]")
+            else:
+                notes.append(f"[не удалось сгенерировать фото: {err}]")
         elif tag == "GEN_DOC" and "::" in payload:
             filename, body = [x.strip() for x in payload.split("::", 1)]
             safe = os.path.basename(filename) or "document.txt"
@@ -3193,6 +3199,28 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     notes.append(f"✅ Отправлено в WA ({label}).")
                 else:
                     notes.append(f"⚠️ Ошибка отправки в WA ({label}): {res}")
+        elif tag == "SEND_WA_IMAGE":
+            obj = parse_json_tag(payload) or {}
+            raw_target = obj.get("to") or obj.get("target") or obj.get("phone") or ""
+            prompt = (obj.get("prompt") or obj.get("text") or "").strip()
+            caption = (obj.get("caption") or "").strip()
+            cid, err = resolve_contact_chat(raw_target)
+            if err:
+                notes.append(f"Не отправила фото в WhatsApp: {err}")
+            elif not prompt:
+                notes.append("Не отправила фото в WhatsApp: не указан промпт.")
+            else:
+                label = contact_label(cid, raw_target)
+                img, gen_err = openai_generate_image(prompt)
+                if not img:
+                    notes.append(f"⚠️ Ошибка генерации фото для WA ({label}): {gen_err}")
+                else:
+                    ok, res = wa_send_file(cid, img, "photo.png", caption=caption[:900])
+                    if ok:
+                        log_message("whatsapp", cid, "Николь", "out", f"[фото] {caption or prompt}"[:4000])
+                        notes.append(f"🖼️ Фото отправлено в WA ({label}).")
+                    else:
+                        notes.append(f"⚠️ Ошибка отправки фото в WA ({label}): {res}")
         elif tag == "WA_DELEGATE":
             obj = parse_json_tag(payload) or {}
             target = str(obj.get("target") or obj.get("to") or obj.get("phone") or "").strip()
@@ -3521,9 +3549,8 @@ def _handle_owner_delegation_intent(chat_id, text):
     return True
 
 
-
 _WA_DIRECT_INTENT_RE = re.compile(
-    r"^(?:напиши|спроси|передай|уточни|позвони|напомни|черкни|отпиши|скинь|отправь)",
+    r"^(?:напиши|спроси|передай|уточни|позвони|напомни|черкни|отпиши|скинь|отправь) ",
     re.I,
 )
 
@@ -3533,7 +3560,6 @@ def _extract_wa_target_from_owner_text(text):
     if not t:
         return "", ""
     low = t.lower()
-    # Explicit role/relation hints from knowledge & contacts
     role_map = [
         ("жене", "жена"), ("жену", "жена"), ("жена", "жена"), ("супруге", "жена"),
         ("мужу", "муж"), ("мужа", "муж"), ("муж", "муж"),
@@ -3547,7 +3573,6 @@ def _extract_wa_target_from_owner_text(text):
             cid, err = resolve_contact_chat(role)
             if cid and cid != "all":
                 return cid, contact_label(cid, role)
-            # Search knowledge for role -> contact name/phone
             facts = [r["fact"] for r in get_all_knowledge(150)]
             for fact in facts:
                 if role in fact.lower():
@@ -3560,13 +3585,11 @@ def _extract_wa_target_from_owner_text(text):
                         cid3 = normalize_wa_chat_id(hit.get("chat_id") or hit.get("phone") or "")
                         if cid3 and not cid3.endswith("@g.us"):
                             return cid3, hit.get("name") or role
-    # Pronoun "ей / её / нему / него" -> last mentioned contacts
     if re.search(r"\b(?:ей|её|ее|нему|его|им)\b", low):
         mentioned = get_last_mentioned_contacts()
         if mentioned:
             return mentioned[0][1], mentioned[0][0]
     return "", ""
-
 
 
 def _compose_wa_outgoing_message(cid, label, intent_text, rules="", is_direct_send=False):
@@ -3605,12 +3628,11 @@ def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
         return False, ""
     if not wa_is_configured() or not is_wa_global_enabled():
         return False, ""
-    if any(tag in (ai_reply or "") for tag in ("[SEND_WA_NOW:", "[SEND_WA:", "[WA_TASK:", "[WA_GUIDE:")):
+    if any(tag in (ai_reply or "") for tag in ("[SEND_WA_NOW:", "[SEND_WA:", "[SEND_WA_IMAGE:", "[WA_TASK:", "[WA_GUIDE:")):
         return False, ""
     cid, label = _extract_wa_target_from_owner_text(raw)
     if not cid:
         return False, ""
-    # Always start/update active wa_task for "спроси / узнай / уточни" so replies are handled
     is_question = bool(re.search(r"\b(?:спроси|узнай|уточни|проверь|поинтересуйся)\b", raw.lower()))
     c_style = get_contact_style(cid, label) or {}
     rules_hint = f"обращение: {c_style['salutation']}" if c_style.get("salutation") else ""
@@ -3673,13 +3695,37 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
             if saved_c:
                 tg_send_text(chat_id, f"📒 Контакт сохранён: {', '.join(saved_c)}", keyboard=True)
                 return
+        m_wa_img = re.match(
+            r"^(?:сделай|сгенерируй|нарисуй|создай)\s+(?:фото|картинку|изображение)\s+(?:и\s+)?(?:отправь|скинь|пришли)\s+(?:в\s+(?:wa|whatsapp|ватсап[е]?)\s+)?(.+?)\s*[:\-–—]\s*(.+)$",
+            text.strip(),
+            re.I | re.S,
+        )
+        if m_wa_img:
+            raw_target, prompt = m_wa_img.group(1).strip(), m_wa_img.group(2).strip()
+            cid, err = resolve_contact_chat(raw_target)
+            if err or not cid or cid == "all":
+                tg_send_text(chat_id, err or f"Не нашла контакт «{raw_target}».", keyboard=True)
+                return
+            with typing_heartbeat("telegram", chat_id):
+                img, gen_err = openai_generate_image(prompt)
+                if not img:
+                    tg_send_text(chat_id, f"⚠️ Не удалось сгенерировать фото: {gen_err}", keyboard=True)
+                    return
+                ok, res = wa_send_file(cid, img, "photo.png", caption="")
+                label = contact_label(cid, raw_target)
+                if ok:
+                    log_message("whatsapp", cid, "Николь", "out", f"[фото] {prompt}"[:4000])
+                    tg_send_text(chat_id, f"🖼️ Фото отправлено в WA ({label}).", keyboard=True)
+                else:
+                    tg_send_text(chat_id, f"⚠️ Ошибка отправки в WA ({label}): {res}", keyboard=True)
+            return
 
     with typing_heartbeat("telegram", chat_id):
         reply, err = ask_ai("telegram", chat_id, text, image_b64=image_b64, allow_web=True)
         if err:
             tg_send_text(chat_id, err)
             return
-        if any(t in reply for t in ("[SEND_WA_NOW:", "[WA_TASK:")):
+        if any(t in reply for t in ("[SEND_WA_NOW:", "[SEND_WA_IMAGE:", "[WA_TASK:")):
             _lines = []
             for _ln in (reply or "").splitlines():
                 _low = _ln.strip().lower()
@@ -4376,6 +4422,7 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
 
 
 
