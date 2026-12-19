@@ -89,7 +89,7 @@ except Exception:
     WA_EXECUTOR = None
 
 session = requests.Session()
-session.headers.update({"User-Agent": "Nikol-Assistant/3.9-v23"})
+session.headers.update({"User-Agent": "Nikol-Assistant/3.10-v25"})
 _http_adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
 session.mount("https://", _http_adapter)
 session.mount("http://", _http_adapter)
@@ -1084,7 +1084,7 @@ def upsert_contact(
                     chat_id or row["chat_id"],
                     tg_username or row["tg_username"],
                     tg_user_id or row["tg_user_id"],
-                    role_note or row["role_note"],
+                    (row["role_note"] if (row["role_note"] and role_note == "поручение WhatsApp") else (role_note or row["role_note"])),
                     source,
                     timezone_str or row["timezone"] or "UTC+5",
                     format_pref or row["format_pref"] or "",
@@ -1128,7 +1128,9 @@ def find_contact(chat_id):
 def contact_label(chat_id, fallback="Контакт"):
     row = find_contact(chat_id)
     if row:
-        return row["name"] + (f" ({row['role_note']})" if row["role_note"] else "")
+        role = (row["role_note"] or "").strip()
+        role = re.sub(r"(?:\s*\(поручение WhatsApp\))+", " (поручение WhatsApp)", role).strip()
+        return row["name"] + (f" ({role})" if role and role not in row["name"] else "")
     return fallback or chat_id
 
 
@@ -1531,7 +1533,7 @@ def flush_outbox_once(limit=25):
                         clean_reply = _sanitize_wa_reply_leakage(process_wa_media_tags(target, raw_reply))
                         extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                         clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
-                        if clean_reply:
+                        if clean_reply and not _is_wa_garbage_reply(clean_reply):
                             ok, err = wa_send_message(target, clean_reply, _allow_queue=False)
                         else:
                             ok = True
@@ -2145,13 +2147,13 @@ def wa_delete_message(chat_id, message_id, only_sender=False):
             green_url("deleteMessage"),
             retries=1,
             timeout=(6, 20),
-            json={"chatId": cid, "idMessage": msg_id, "onlySender": bool(only_sender)},
+            json={"chatId": cid, "idMessage": msg_id},
         )
         if r.status_code == 200:
             with db() as conn:
                 conn.execute(
-                    "UPDATE messages SET text='[удалено по запросу владельца]' WHERE platform='whatsapp' AND wa_message_id=?",
-                    (msg_id,),
+                    "UPDATE messages SET text='[удалено по запросу владельца]' WHERE platform='whatsapp' AND chat_id=? AND wa_message_id=?",
+                    (cid, msg_id),
                 )
             return True, "ok"
         return False, f"Green-API {r.status_code}: {r.text[:200]}"
@@ -2210,6 +2212,7 @@ def get_recent_wa_send_batches(limit_chats=10):
             """
             SELECT id, seq, chat_id, contact_name, text, wa_message_id, status, created_at
             FROM wa_outbox_log
+            WHERE status != 'deleted'
             ORDER BY id DESC LIMIT 120
             """
         ).fetchall()
@@ -2577,6 +2580,20 @@ _OWNER_ADDR_RE = re.compile(
 )
 
 
+def _is_wa_garbage_reply(text):
+    s = (text or "").strip().lower()
+    if not s or s in {"готово.", "готово", "ок", "окей", "---"}:
+        return True
+    bad_markers = (
+        "принял, семён викторович",
+        "принял, семенов викторович",
+        "продолжаю диалог в заданном стиле",
+        "с учётом приоритетов",
+        "переключаюсь на непрерывную работу",
+    )
+    return any(m in s for m in bad_markers)
+
+
 def _sanitize_wa_reply_leakage(text):
     t = (text or "").strip()
     if not t:
@@ -2590,15 +2607,21 @@ def _sanitize_wa_reply_leakage(text):
         "активное поручение #",
         "режим: непрерывный автономный диалог",
         "как поступить? передать, что договорились",
+        "принял, семён викторович",
+        "продолжаю диалог в заданном стиле",
+        "с учётом приоритетов",
     )
     cleaned_lines = []
     leaked_owner_lines = []
     for line in t.splitlines():
-        low = line.strip().lower()
+        st = line.strip()
+        if st == "---":
+            continue
+        low = st.lower()
         if any(f in low for f in forbidden_lines):
             continue
         if _OWNER_ADDR_RE.match(line):
-            leaked_owner_lines.append(line.strip())
+            leaked_owner_lines.append(st)
             continue
         cleaned_lines.append(line)
     out = "\n".join(cleaned_lines).strip()
@@ -2778,13 +2801,37 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
     aliases = resolve_wa_chat_aliases(chat_id)
     task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
     task_ctx = (
-        f"Контекст задачи #{task['id']}: цель «{task['goal']}», правила: «{task['rules'] or 'без доп. ограничений'}»."
+        f"Активное поручение #{task['id']}: цель «{task['goal']}», правила: «{task['rules'] or 'без доп. ограничений'}»."
         if task
         else ""
     )
+    recent_hist = get_recent_messages("whatsapp", chat_id, limit=12)
+    hist_lines = []
+    for r in recent_hist:
+        who = "Ты (Николь)" if r["direction"] == "out" else (r["sender_name"] or sender_name or "Собеседник")
+        hist_lines.append(f"[{who}]: {r['text']}")
+    hist_ctx = "\n".join(hist_lines) if hist_lines else "Нет истории."
     first_ctx = "Это первое сообщение в чате." if is_first_time else "Продолжение диалога."
-    extra = f"{first_ctx} {task_ctx}\nПриоритетные правила WA:\n{knowledge_context_smart(f'{chat_id} {sender_name} {incoming_text}', limit=50)}\nСтиль WA: {get_setting('wa_style', '')}"
-    return ask_ai("whatsapp", chat_id, incoming_text, image_b64=image_b64, allow_web=True, extra_context=extra, contact_name=sender_name)
+    extra = (
+        f"{first_ctx} {task_ctx}\n"
+        f"Недавний контекст переписки:\n{hist_ctx}\n"
+        f"Инструкция: анализируй последнее сообщение собеседника с учётом контекста (вопросы, фото, договорённости), "
+        f"не отвечай шаблонным «Готово.» и не пиши служебных фраз владельцу.\n"
+        f"Приоритетные правила WA:\n{knowledge_context_smart(f'{chat_id} {sender_name} {incoming_text}', limit=80)}\n"
+        f"Стиль WA: {get_setting('wa_style', '')}"
+    )
+    reply, err = ask_ai("whatsapp", chat_id, incoming_text, image_b64=image_b64, allow_web=True, extra_context=extra, contact_name=sender_name)
+    if not err and _is_wa_garbage_reply(reply):
+        retry_prompt = (
+            f"Собеседник написал: «{incoming_text}». "
+            f"Дай живой, уместный ответ в контексте переписки (если это фото — опиши и отреагируй по-человечески; "
+            f"если это приветствие после вопроса/задачи — напомни о сути и спроси как дела)."
+        )
+        reply2, err2 = ask_ai("whatsapp", chat_id, retry_prompt, image_b64=image_b64, allow_web=False, extra_context=extra, contact_name=sender_name)
+        if not err2 and reply2 and not _is_wa_garbage_reply(reply2):
+            return reply2, ""
+        return "", ""
+    return reply, err
 
 
 def openai_transcribe_audio(audio_bytes, filename="voice.ogg"):
@@ -4036,10 +4083,12 @@ def _process_whatsapp_payload(payload):
                 clean_reply = _sanitize_wa_reply_leakage(process_wa_media_tags(cid, raw_reply))
                 extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                 clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
-                if clean_reply:
+                if clean_reply and not _is_wa_garbage_reply(clean_reply):
                     ok, res = wa_send_humanlike(cid, clean_reply)
                     if ok and get_setting("wa_mirror_delegated_to_tg", "0") == "1":
                         notify_owner(f"📤 WA · {label}: {clean_reply}", dedup_key=f"wa_m:{cid}", window_sec=30)
+                elif clean_reply and _is_wa_garbage_reply(clean_reply):
+                    notify_owner(f"🛡️ Заблокирован мусорный автоответ WA ({label}): «{clean_reply[:120]}»", dedup_key=f"wa_trash:{cid}", window_sec=120)
                 dispatch_wa_escalation(cid, label, need_owner_match, extra_owner_match)
         else:
             if get_setting("wa_summary_to_tg", "0") == "1":
@@ -4302,7 +4351,6 @@ def run_polling():
 def _bootstrap_runtime():
     if os.getenv("SKIP_DB_BOOTSTRAP", "0") == "1":
         return
-    init_db()
     if acquire_lease("db_bootstrap", ttl_seconds=30):
         try:
             restore_latest_backup_if_needed()
@@ -4310,6 +4358,8 @@ def _bootstrap_runtime():
             maybe_backup_database(force=True)
         finally:
             release_lease("db_bootstrap")
+    else:
+        init_db()
     atexit.register(lambda: maybe_backup_database(force=True))
     atexit.register(_shutdown_executor)
     _start_background_loops()
@@ -4326,6 +4376,7 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
 
 
 
