@@ -1840,7 +1840,9 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для управления глобальным доступом WA: [WA_DELEGATE: {\"target\":\"all или имя/номер\",\"enable\":true}]",
             "Для дополнительного указания по активному поручению: [WA_GUIDE: {\"target\":\"имя или номер\",\"instruction\":\"что уточнить\"}]",
             "Для остановки поручения: [WA_STOP: {\"target\":\"имя или номер\"}]",
-            "Для разовой отправки (черновик с подтверждением): [SEND_WA: {\"to\":\"номер или @c.us\",\"text\":\"текст\"}]",
+            "Для МГНОВЕННОЙ отправки в WhatsApp без черновика используй тег: [SEND_WA_NOW: {\"to\":\"имя, роль или номер\",\"text\":\"текст\"}]",
+            "Для черновика с подтверждением используй: [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}]",
+            "При любой команде «напиши <кому> ...» НЕ пиши текст сообщения собеседнику в ответ в Telegram — обязательно верни тег [SEND_WA_NOW: ...] или [WA_TASK: ...].",
             "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
             "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
             "Для отметки оплаты: [MARK_PAID: {\"student\":\"Имя\",\"amount\":5000,\"currency\":\"KZT\"}]",
@@ -2039,7 +2041,7 @@ def openai_tts(text):
 # =============================================================================
 _TAG_NAMES = (
     "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "SET_CONTACT_STYLE",
-    "FINANCE", "SAVE_CONTACT", "SEND_WA", "WA_TASK", "WA_DELEGATE",
+    "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "WA_TASK", "WA_DELEGATE",
     "WA_GUIDE", "WA_STOP", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
     "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_DOC", "BUTTONS",
 )
@@ -2258,6 +2260,21 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 draft_id = create_pending_wa_draft(tg_chat_id, raw_target, cid, label, msg)
                 tg_send_draft_approval(tg_chat_id, draft_id, label, cid, msg)
                 notes.append(f"Черновик для {label} ({cid}) готов — подтверди отправку.")
+        elif tag == "SEND_WA_NOW":
+            obj = parse_json_tag(payload) or {}
+            raw_target = obj.get("to") or obj.get("target") or obj.get("phone") or ""
+            cid, err = resolve_contact_chat(raw_target)
+            msg = (obj.get("text") or "").strip()
+            if err:
+                notes.append(f"Не отправила в WhatsApp: {err}")
+            elif cid and msg:
+                label = contact_label(cid, raw_target)
+                set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
+                ok, res = wa_send_humanlike(cid, msg, delay_override=0.0)
+                if ok:
+                    notes.append(f"✅ Отправлено в WA ({label}).")
+                else:
+                    notes.append(f"⚠️ Ошибка отправки в WA ({label}): {res}")
         elif tag == "WA_DELEGATE":
             obj = parse_json_tag(payload) or {}
             target = str(obj.get("target") or obj.get("to") or obj.get("phone") or "").strip()
@@ -2595,6 +2612,23 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
         if err:
             tg_send_text(chat_id, err)
             return
+        m_direct = re.match(
+            r"^(?:напиши|отправь|передай)\s+(?:в\s+wa|в\s+whatsapp|в\s+ватсап)?\s*([^,:\n]+?)\s*(?:,|:|\s+что|\s+о\s+том\s+что)\s+(.+)$",
+            (text or "").strip(),
+            re.I | re.S,
+        )
+        if m_direct and not any(t in reply for t in ("[SEND_WA_NOW:", "[SEND_WA:", "[WA_TASK:")):
+            raw_target = m_direct.group(1).strip()
+            cid, err = resolve_contact_chat(raw_target)
+            if cid and cid != "all" and not err:
+                label = contact_label(cid, raw_target)
+                clean_msg = _sanitize_wa_reply_leakage(reply)
+                if clean_msg:
+                    set_wa_chat_delegated_full(cid, enabled=True, contact_name=label)
+                    ok, res = wa_send_humanlike(cid, clean_msg, delay_override=0.0)
+                    final = f"✅ Отправлено в WA ({label}):\n«{clean_msg}»" if ok else f"⚠️ Ошибка WA ({label}): {res}"
+                    tg_send_text_with_buttons(chat_id, final, [], keyboard=True)
+                    return
         final, dynamic_buttons = process_tags(chat_id, reply, original_owner_text=text)
         if voice_input:
             cleaned_for_speech, _ = extract_tags_balanced(final)
@@ -3112,4 +3146,6 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
 
