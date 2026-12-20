@@ -89,63 +89,6 @@ MAX_FILE_BYTES = min(
     max(1024 * 1024, int(os.getenv("MAX_FILE_BYTES", str(20 * 1024 * 1024)))),
 )
 OPENAI_TRANSCRIPTION_MODEL = (os.getenv("OPENAI_TRANSCRIPTION_MODEL") or "gpt-transcribe").strip()
-OPENAI_FAST_MODEL = (os.getenv("OPENAI_FAST_MODEL") or "gpt-4o-mini").strip()
-OPENAI_STRONG_MODEL = (os.getenv("OPENAI_STRONG_MODEL") or OPENAI_MODEL or "gpt-4.1").strip()
-WEB_SEARCH_MODE = (os.getenv("WEB_SEARCH_MODE") or "auto").strip().lower()  # off | auto | always
-
-_WEB_QUERY_RE = re.compile(
-    r"\b("
-    r"курс|валют|тенге|доллар|евро|рубль|биткоин|крипт|"
-    r"погод\w*|прогноз|температур\w*|дожд\w*|снег\w*|"
-    r"новост\w*|событ\w*|что нового|свеж\w*|афиш\w*|расписани\w*|"
-    r"цен\w*|стоимост\w*|купить|наличи\w*|тариф\w*|закон\w*|налог\w*|"
-    r"сегодня|сейчас|вчера|завтра|2025|2026|результат\w*|счёт|счет|матч\w*"
-    r")\b",
-    re.I,
-)
-
-
-def needs_web_search(text, image_b64="", allow_web=True):
-    if not allow_web or WEB_SEARCH_MODE == "off":
-        return False
-    if WEB_SEARCH_MODE == "always":
-        return True
-    q = (text or "").strip()
-    if not q:
-        return False
-    if image_b64 and not _WEB_QUERY_RE.search(q):
-        return False
-    return bool(_WEB_QUERY_RE.search(q))
-
-
-def select_model_for_request(platform, user_text, image_b64="", force_strong=False, preferred_model=""):
-    if preferred_model:
-        base = [preferred_model]
-    elif force_strong or image_b64:
-        base = [OPENAI_STRONG_MODEL, OPENAI_MODEL, OPENAI_FAST_MODEL]
-    else:
-        txt = (user_text or "").strip()
-        low = txt.lower()
-        is_complex = (
-            len(txt) > 320
-            or needs_web_search(txt, image_b64="", allow_web=True)
-            or any(k in low for k in (
-                "проанализируй", "сравни", "доклад", "сводк", "поручен",
-                "рассылк", "код", "sql", "скрипт", "договор", "переписк",
-            ))
-        )
-        if platform == "whatsapp" and not is_complex:
-            base = [OPENAI_WA_MODEL if OPENAI_WA_MODEL != OPENAI_MODEL else OPENAI_FAST_MODEL, OPENAI_FAST_MODEL, OPENAI_STRONG_MODEL]
-        elif platform == "telegram" and not is_complex:
-            base = [OPENAI_FAST_MODEL, OPENAI_MODEL, OPENAI_STRONG_MODEL]
-        else:
-            base = [OPENAI_STRONG_MODEL, OPENAI_MODEL, OPENAI_FAST_MODEL]
-
-    models = []
-    for m in (*base, *OPENAI_FALLBACK_MODELS):
-        if m and m not in models:
-            models.append(m)
-    return models
 OWNER_TZ_OFFSET_HOURS = int(os.getenv("OWNER_TZ_OFFSET_HOURS", "5"))
 OWNER_TZ = timezone(timedelta(hours=OWNER_TZ_OFFSET_HOURS))
 
@@ -2922,9 +2865,10 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
             instructions = (instructions + "\n" + content).strip() if instructions else content
         else:
             input_items.append({"role": role, "content": content})
-    prompt_join = " ".join(str(m.get("content", "")) for m in messages if m.get("role") != "system")
-    should_web = needs_web_search(prompt_join, allow_web=use_web)
-    models = select_model_for_request("telegram", prompt_join, force_strong=True, preferred_model=preferred_model)
+    models = []
+    for m in (preferred_model, OPENAI_MODEL, OPENAI_WA_MODEL, *OPENAI_FALLBACK_MODELS):
+        if m and m not in models:
+            models.append(m)
     last_err = None
     for model_name in models:
         try:
@@ -2934,7 +2878,7 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
                 "input": input_items or [{"role": "user", "content": ""}],
                 "store": False,
             }
-            if should_web:
+            if use_web:
                 payload["tools"] = [{"type": "web_search_preview"}]
             data, err = openai_request(payload, timeout=75)
             if err:
@@ -3359,13 +3303,16 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
         input_items.append({"role": role, "content": txt})
     input_items.append({"role": "user", "content": content})
 
-    use_web = needs_web_search(user_text, image_b64=image_b64, allow_web=allow_web)
-    models = select_model_for_request(platform, user_text, image_b64=image_b64)
+    model_to_use = OPENAI_WA_MODEL if platform == "whatsapp" else OPENAI_MODEL
+    models = []
+    for m in (model_to_use, OPENAI_MODEL, *OPENAI_FALLBACK_MODELS):
+        if m and m not in models:
+            models.append(m)
     last_err = ""
     sys_prompt = build_system_instruction(platform, chat_id=chat_id, contact_name=contact_name)
     for m in models:
         payload = {"model": m, "instructions": sys_prompt, "input": input_items, "store": False}
-        if use_web:
+        if allow_web:
             payload["tools"] = [{"type": "web_search_preview"}]
         data, err = openai_request(payload)
         if not err:
@@ -5286,6 +5233,11 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
 
 
 
