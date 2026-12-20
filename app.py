@@ -1007,6 +1007,32 @@ def set_wa_chat_delegated(chat_id, enabled=True):
     return True
 
 
+def _execute_wa_media_item(wa_chat_id, kind, payload):
+    if kind == "GEN_IMAGE":
+        img, err = openai_generate_image(payload)
+        if not img:
+            return False, f"не удалось сгенерировать фото: {err}"
+        ok, res = wa_send_file(wa_chat_id, img, "photo.png", caption=payload[:300])
+        if ok:
+            log_message("whatsapp", wa_chat_id, "Николь", "out", f"[фото] {payload[:300]}")
+            return True, "ok"
+        return False, f"не удалось отправить фото: {res}"
+    if kind == "GEN_DOC" and "::" in (payload or ""):
+        filename, body = [x.strip() for x in payload.split("::", 1)]
+        safe = os.path.basename(filename) or "document.txt"
+        body_bytes = body.encode("utf-8")
+        if len(body_bytes) > MAX_DOC_BYTES:
+            return False, f"файл {safe} превышает лимит {MAX_DOC_BYTES} байт"
+        if not re.search(r"\.(csv|txt|md|json|html)$", safe, re.I):
+            return False, f"неподдерживаемый формат файла: {safe}"
+        ok, res = wa_send_file(wa_chat_id, body_bytes, safe, caption="Готово.")
+        if ok:
+            log_message("whatsapp", wa_chat_id, "Николь", "out", f"[документ] {safe}")
+            return True, "ok"
+        return False, f"не удалось отправить файл {safe}: {res}"
+    return False, "некорректный запрос медиа/документа"
+
+
 def set_wa_chat_delegated_full(chat_id, enabled=True, contact_name=""):
     if is_all_chats_target(chat_id):
         prev_global = get_setting("wa_global_enabled", "1")
@@ -1752,7 +1778,7 @@ def flush_outbox_once(limit=25):
                     if not ai_err and reply:
                         need_owner_match = WA_NEED_OWNER_RE.search(reply or "")
                         raw_reply = WA_NEED_OWNER_RE.sub("", WA_DONE_RE.sub("", reply or "")).strip()
-                        clean_reply = _sanitize_wa_reply_leakage(process_wa_media_tags(target, raw_reply))
+                        clean_reply = _apply_wa_style_postfilters(target, process_wa_media_tags(target, raw_reply, contact_name=contact_label(target, target)), contact_name=contact_label(target, target))
                         extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                         clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
                         if clean_reply and not _is_wa_garbage_reply(clean_reply):
@@ -2861,6 +2887,140 @@ def _sanitize_wa_reply_leakage(text):
     return out
 
 
+_WA_GREETING_WORDS_RE = re.compile(
+    r"(?:\b(?:привет(?:ик|ствую)?|здравствуй(?:те)?|добр(?:ый\s+день|ое\s+утро|ый\s+вечер|ой\s+ночи|ого\s+дня|ого\s+времени\s+суток)|салам(?:\s+алейкум)?|ассаламу\s+алейкум|с[әа]лем(?:етс[іи]з(?:\s+бе)?)?|хай|hello|hi)\b)",
+    re.I,
+)
+
+_WA_LEADING_GREETING_CLAUSE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:[А-ЯЁA-Z][а-яёa-zA-Z\-]{1,25}(?:\s+[А-ЯЁA-Z][а-яёa-zA-Z\-]{1,25}){0,2}\s*,\s*)?"
+    r"(?:привет(?:ик|ствую)?|здравствуй(?:те)?|добр(?:ый\s+день|ое\s+утро|ый\s+вечер|ой\s+ночи|ого\s+дня|ого\s+времени\s+суток)|салам(?:\s+алейкум)?|ассаламу\s+алейкум|с[әа]лем(?:етс[іи]з(?:\s+бе)?)?|хай|hello|hi)"
+    r"(?:\s*,\s*[А-ЯЁA-Z][а-яёa-zA-Z\-]{1,25}(?:\s+[А-ЯЁA-Z][а-яёa-zA-Z\-]{1,25}){0,2})?"
+    r"[!.,;:\s]*"
+    r")+",
+    re.I,
+)
+
+_WA_SELF_INTRO_RE = re.compile(
+    r"^\s*(?:это\s+(?:снова\s+|опять\s+)?(?:твоя\s+|ваша\s+)?(?:помощница\s+)?николь|я\s+николь(?:\s*,?\s*(?:твоя|ваша)?\s*помощница)?)[!.,;:\s]*",
+    re.I,
+)
+
+
+def _wa_style_rules_blob(chat_id="", contact_name=""):
+    parts = [get_setting("wa_style", "")]
+    if chat_id or contact_name:
+        cs = get_contact_style(chat_id, contact_name) or {}
+        parts.extend([cs.get("tone", ""), cs.get("salutation", ""), cs.get("notes", "")])
+    for r in get_all_knowledge(100):
+        parts.append(r["fact"] or "")
+    return " \n ".join(p for p in parts if p).lower()
+
+
+def _wa_forbids_dashes(chat_id="", contact_name=""):
+    blob = _wa_style_rules_blob(chat_id, contact_name)
+    markers = (
+        "без дефис", "без тире", "не используй дефис", "не используй тире",
+        "никаких дефис", "никаких тире", "убери дефис", "убери тире",
+        "не ставь дефис", "не ставь тире",
+    )
+    return any(m in blob for m in markers)
+
+
+def _strip_wa_dashes(text):
+    t = (text or "").strip()
+    if not t:
+        return ""
+    # Убираем тире и дефисы-разделители между словами/фразами, сохраняя дефисы внутри слов (например, «кто-то»)
+    t = re.sub(r"\s*[—–]\s*", ", ", t)
+    t = re.sub(r"\s+-\s+", ", ", t)
+    t = re.sub(r",\s*,+", ", ", t)
+    t = re.sub(r"([!?.:])\s*,\s*", r"\1 ", t)
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.strip(" ,")
+
+
+def _strip_repeated_wa_greeting(text):
+    t = (text or "").strip()
+    if not t:
+        return ""
+    # Не трогаем, если сообщение состоит буквально из одного приветствия
+    candidate = _WA_LEADING_GREETING_CLAUSE_RE.sub("", t, count=1).strip()
+    candidate = _WA_SELF_INTRO_RE.sub("", candidate, count=1).strip()
+    if not candidate:
+        return t
+    # Если после удаления осталась заглавная/строчная буква — аккуратно поднимаем регистр
+    candidate = candidate.lstrip(" ,;:—–-")
+    if candidate and candidate[0].islower():
+        candidate = candidate[0].upper() + candidate[1:]
+    return candidate
+
+
+def has_recent_wa_outgoing(chat_id, hours=12):
+    cid = normalize_wa_chat_id(chat_id)
+    if not cid:
+        return False
+    aliases = resolve_wa_chat_aliases(cid) or [cid]
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, float(hours)))).isoformat()
+    placeholders = ",".join("?" for _ in aliases)
+    with db(_backup=False) as conn:
+        row = conn.execute(
+            f"""
+            SELECT 1 FROM messages
+            WHERE platform='whatsapp' AND direction='out'
+              AND chat_id IN ({placeholders}) AND created_at >= ?
+            LIMIT 1
+            """,
+            (*aliases, cutoff),
+        ).fetchone()
+    return row is not None
+
+
+def has_recent_wa_greeting(chat_id, hours=18):
+    cid = normalize_wa_chat_id(chat_id)
+    if not cid:
+        return False
+    aliases = resolve_wa_chat_aliases(cid) or [cid]
+    now_local = owner_now()
+    today_start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    lookback_utc = datetime.now(timezone.utc) - timedelta(hours=max(1, float(hours)))
+    cutoff = min(today_start_utc, lookback_utc).isoformat()
+    placeholders = ",".join("?" for _ in aliases)
+    with db(_backup=False) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT text FROM messages
+            WHERE platform='whatsapp' AND direction='out'
+              AND chat_id IN ({placeholders}) AND created_at >= ?
+            ORDER BY id DESC LIMIT 30
+            """,
+            (*aliases, cutoff),
+        ).fetchall()
+    for r in rows:
+        if _WA_GREETING_WORDS_RE.search(r["text"] or ""):
+            return True
+    return False
+
+
+def _apply_wa_style_postfilters(chat_id, text, contact_name=""):
+    out = _sanitize_wa_reply_leakage(text)
+    if not out:
+        return ""
+    # Сохраняем тег эскалации отдельно, чтобы фильтры стиля его не повредили
+    esc_matches = WA_NEED_OWNER_RE.findall(out)
+    body = WA_NEED_OWNER_RE.sub("", out).strip()
+    if body:
+        if has_recent_wa_greeting(chat_id):
+            body = _strip_repeated_wa_greeting(body)
+        if _wa_forbids_dashes(chat_id, contact_name):
+            body = _strip_wa_dashes(body)
+    if esc_matches:
+        esc_str = " ".join(f"[WA_NEED_OWNER: {m.strip()}]" for m in esc_matches if m.strip())
+        return (body + "\n" if body else "") + esc_str
+    return body
+
+
 def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
     name = get_setting("assistant_name", "Николь")
     user = get_setting("user_name", "Семён Викторович")
@@ -2890,7 +3050,8 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для генерации и отправки картинки/фото сразу в WhatsApp используй: [SEND_WA_IMAGE: {\"to\":\"имя, роль или номер\",\"prompt\":\"описание картинки или фото\",\"caption\":\"подпись (опционально)\"}]",
             "Тег [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}] используй только если владелец сам попросил черновик/проверку.",
             "Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.",
-            "В Telegram на любые команды и поручения отвечай максимально коротко: просто «Принято», «Хорошо», «Выполнила» или «Готово». Не пиши статусы вроде «Режим WA включён», «Отправлено в WA», «Указание учтено» и не выводи номера телефонов или @c.us — если нужно назвать контакт, пиши только имя.",
+            "В Telegram на любые команды, правила, запоминание, смену стиля, сохранение контактов и поручения отвечай ТОЛЬКО одним словом: «Хорошо». Не добавляй смайлы, имя, отчёты, повторы правил, фразы вроде «Стиль обновлён», «Запомнила», «Выполнила», «Принято» и не перечисляй сделанные задачи.",
+            f"Текущий стиль WhatsApp (при обновлении через SET_STYLE сохраняй прежние актуальные требования и добавляй новые, если владелец явно не попросил сбросить стиль): {get_setting('wa_style', '')}",
             "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
             "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
             "Для отметки оплаты: [MARK_PAID: {\"student\":\"Имя\",\"amount\":5000,\"currency\":\"KZT\"}]",
@@ -2920,24 +3081,37 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
                 style_lines.append(
                     f"Обращайся к собеседнику естественно, варьируя форму обращения в духе «{c_style['salutation']}» (не повторяй одну и ту же фразу слово в слово)."
                 )
+        already_greeted = has_recent_wa_greeting(chat_id)
+        already_chatted = has_recent_wa_outgoing(chat_id)
+        no_dashes_rule = (
+            "КРИТИЧНО ПО ФОРМАТИРОВАНИЮ: НЕ используй дефисы и тире («—», «–», «-») для разделения частей фразы; пиши просто запятыми или точками."
+            if _wa_forbids_dashes(chat_id, contact_name)
+            else ""
+        )
+        greeting_rule = (
+            "КРИТИЧНО ПО ПРИВЕТСТВИЮ: В этом чате ты УЖЕ здоровалась ранее. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО снова здороваться (никаких «привет», «здравствуйте», «добрый день», «доброе утро», «добрый вечер», «салам», «хорошего дня») и представляться заново («это Николь»). Начинай сразу по сути сообщения."
+            if (already_greeted or already_chatted)
+            else (
+                f"При первом сообщении в новом чате включи представление в духе: «{greeting}»; далее не повторяй."
+                if greeting
+                else "При первом сообщении в новом чате один раз коротко и естественно поздоровайся и представься, если это соответствует стилю; далее не повторяй."
+            )
+        )
         lines += [
-            "Ты общаешься напрямую в WhatsApp от имени владельца с текущим собеседником.",
+            "Ты общаешься напрямую в WhatsApp с текущим собеседником. Строго соблюдай роль, манеру и все ограничения из стиля общения и приоритетных правил (например, если сказано писать от лица Николь, помощницы владельца, пиши именно от лица Николь; если сказано без официальных слов и канцелярита, пиши просто и как живой человек).",
             "КРИТИЧНО: текст ответа отправляется ТОЛЬКО в текущий чат WhatsApp собеседнику. Никогда не обращайся к владельцу (Семён Викторович, «Вы», «как поступить?») в основном тексте ответа.",
             "Ты обязана внимательно учитывать всю доступную историю именно этого чата, имена, договорённости, даты, местоимения и предыдущие ответы. Не отвечай на последнее сообщение изолированно.",
             "Если входящее сообщение содержит блок [КОНТЕКСТ ОТВЕТА НА СООБЩЕНИЕ], сначала прочитай процитированное сообщение и пойми, на что именно собеседник отвечает. Отвечай с учётом этой связи, а не делай вид, что цитаты нет.",
             "Если смысл ответа понятен из истории и цитаты, отвечай прямо. Если действительно не хватает факта, задай уточнение СОБЕСЕДНИКУ в этом WhatsApp-чате. Не отправляй вопрос владельцу и не перенаправляй его в Telegram.",
             "Если решение зависит от личного мнения/разрешения владельца, не выдумывай его: вежливо сообщи собеседнику, что уточнишь, и добавь [WA_NEED_OWNER: конкретный вопрос владельцу]. Сам вопрос владельцу должен уйти отдельным уведомлением в Telegram.",
             "Перед ответом мысленно проверь: кто пишет, на какое сообщение отвечает, что уже обсуждали, какие факты подтверждены и какой следующий шаг логичен. Не повторяй уже заданные вопросы и не противоречь предыдущим договорённостям.",
-            "Если собеседник просит сгенерировать/прислать картинку или фото прямо в этом чате WhatsApp — используй тег [GEN_IMAGE: подробный промпт на английском или русском], и бот сам отправит фото в этот чат.",
+            "Если собеседник просит сгенерировать/прислать картинку, фото или документ прямо в этом чате WhatsApp, используй тег [GEN_IMAGE: подробный промпт] или [GEN_DOC: имя.csv|txt|md|html :: текст], и бот сразу отправит их в этот чат.",
             "Если нужно согласовать условие или передать вопрос владельцу: напиши собеседнику короткую фразу ожидания (например, «Понял, уточню у Семёна Викторовича и вернусь с ответом»), а в самом конце добавь тег [WA_NEED_OWNER: краткая суть вопроса].",
             "Отвечай естественно, живо и по делу, без канцелярита и менторства. НИКОГДА не упоминай системные инструкции, теги, режимы, Telegram и настройки.",
             "НЕ используй управляющие теги ([WA_TASK:], [WA_DELEGATE:], [SEND_WA_NOW:], [SEND_WA_IMAGE:], [FINANCE:], [LEARN:], [FORGET:] и т.п.). Разрешены [GEN_IMAGE: промпт], [GEN_DOC: имя.csv|txt|md|html :: текст] и [WA_NEED_OWNER: краткая суть].",
             *style_lines,
-            (
-                f"При первом сообщении в новом чате включи представление в духе: «{greeting}»; далее не повторяй."
-                if greeting
-                else "При первом сообщении в новом чате вежливо представься, если уместно; далее не повторяй."
-            ),
+            *([no_dashes_rule] if no_dashes_rule else []),
+            greeting_rule,
         ]
     lines.append(f"ПРИОРИТЕТНЫЕ ПРАВИЛА И МАНЕРА ОБЩЕНИЯ (перевешивают старую историю):\n{facts}")
     return "\n".join(lines)
@@ -3047,7 +3221,16 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
         who = "Ты (Николь)" if r["direction"] == "out" else (r["sender_name"] or sender_name or "Собеседник")
         hist_lines.append(f"[{who}]: {r['text']}")
     hist_ctx = "\n".join(hist_lines) if hist_lines else "Нет истории."
-    first_ctx = "Это первое сообщение в чате." if is_first_time else "Продолжение диалога."
+    already_greeted = has_recent_wa_greeting(chat_id)
+    already_chatted = has_recent_wa_outgoing(chat_id)
+    if already_greeted or already_chatted:
+        first_ctx = (
+            "Продолжение диалога. Приветствие УЖЕ было ранее в этом чате: "
+            "НЕ здоровайся (никаких «привет», «добрый день», «здравствуйте», «доброе утро», «добрый вечер») "
+            "и НЕ представляйся заново. Сразу отвечай по делу."
+        )
+    else:
+        first_ctx = "Это первое сообщение в чате." if is_first_time else "Продолжение диалога."
     extra = (
         f"{first_ctx} {task_ctx}\n"
         f"Недавний контекст переписки:\n{hist_ctx}\n"
@@ -3069,8 +3252,10 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
         )
         reply2, err2 = ask_ai("whatsapp", chat_id, retry_prompt, image_b64=image_b64, allow_web=False, extra_context=extra, contact_name=sender_name)
         if not err2 and reply2 and not _is_wa_garbage_reply(reply2):
-            return reply2, ""
+            return _apply_wa_style_postfilters(chat_id, reply2, contact_name=sender_name), ""
         return "", ""
+    if not err and reply:
+        reply = _apply_wa_style_postfilters(chat_id, reply, contact_name=sender_name)
     return reply, err
 
 
@@ -3260,30 +3445,17 @@ def _prepare_schedule_broadcast(tg_chat_id, weekday, reason, template):
     return bid, f"Подготовила рассылку ({len(items)} чел.) — подтверди кнопкой."
 
 
-def process_wa_media_tags(wa_chat_id, text):
+def process_wa_media_tags(wa_chat_id, text, contact_name=""):
     notes = []
     matches, cleaned_raw = extract_tags_balanced(text or "", allowed_tags=_WA_ALLOWED_TAG_NAMES)
     for tag, payload in matches:
-        if tag == "GEN_IMAGE":
-            img, err = openai_generate_image(payload)
-            if img:
-                ok, res = wa_send_file(wa_chat_id, img, "photo.png", caption=payload[:300])
-                if ok:
-                    log_message("whatsapp", wa_chat_id, "Николь", "out", f"[фото] {payload[:300]}")
-                else:
-                    notes.append(f"[не удалось отправить фото: {res}]")
-            else:
-                notes.append(f"[не удалось сгенерировать фото: {err}]")
-        elif tag == "GEN_DOC" and "::" in payload:
-            filename, body = [x.strip() for x in payload.split("::", 1)]
-            safe = os.path.basename(filename) or "document.txt"
-            body_bytes = body.encode("utf-8")
-            if len(body_bytes) > MAX_DOC_BYTES:
-                notes.append(f"[файл {safe} превышает лимит {MAX_DOC_BYTES} байт]")
-            elif re.search(r"\.(csv|txt|md|json|html)$", safe, re.I):
-                ok, res = wa_send_file(wa_chat_id, body_bytes, safe, caption="Готово.")
-                if not ok:
-                    notes.append(f"[не удалось отправить файл {safe}: {res}]")
+        if tag not in ("GEN_IMAGE", "GEN_DOC"):
+            continue
+        if tag == "GEN_DOC" and "::" not in payload:
+            continue
+        ok, err = _execute_wa_media_item(wa_chat_id, tag, payload)
+        if not ok:
+            notes.append(f"[{err}]")
     clean = _sanitize_wa_reply_leakage(cleaned_raw)
     if notes:
         clean = (clean + "\n" if clean else "") + "\n".join(notes)
@@ -3304,7 +3476,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
         elif tag == "SET_STYLE" and "::" in payload:
             scope, style = [x.strip() for x in payload.split("::", 1)]
             if scope in ("telegram", "whatsapp") and style:
-                set_setting(f"{scope[:2]}_style", style)
+                set_setting("tg_style" if scope == "telegram" else "wa_style", style)
                 notes.append(f"Стиль ({scope}) обновлён.")
         elif tag == "SET_CONTACT_STYLE":
             obj = parse_json_tag(payload) or {}
@@ -3614,14 +3786,41 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             if isinstance(obj, list):
                 dynamic_buttons.extend(obj[:8])
 
-    _short_acks = {"принято.", "принято", "выполнила.", "выполнила", "выполнил.", "выполнил", "хорошо.", "хорошо", "готово.", "готово", "ок.", "ок", "остановила.", "остановила", "остановил.", "остановил"}
+    _silent_prefixes = (
+        "запомнила:", "удалено из памяти:", "стиль (", "стиль для ",
+        "нижняя клавиатура ", "добавлено кнопок:", "эти кнопки уже есть",
+        "удалено кнопок:", "операция записана.", "контакт сохранён:",
+        "черновик для ", "⏰ напоминание #", "📅 добавлено в расписание:",
+        "💳 оплата отмечена:", "подготовила рассылку", "картинка отправлена.",
+        "файл ", "принято.", "принято", "выполнила.", "выполнила",
+        "выполнил.", "выполнил", "хорошо.", "хорошо", "готово.", "готово",
+        "ок.", "ок", "остановила.", "остановила", "остановил.", "остановил",
+    )
+    _action_tags = {
+        "LEARN", "FORGET", "SET_STYLE", "SET_CONTACT_STYLE",
+        "SET_KEYBOARD", "ADD_KEYBOARD_BUTTONS", "REMOVE_KEYBOARD_BUTTONS",
+        "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "SEND_WA_IMAGE",
+        "WA_DELEGATE", "WA_TASK", "WA_GUIDE", "WA_STOP", "REMIND",
+        "ADD_SCHEDULE", "MARK_PAID", "BROADCAST_SCHEDULE",
+    }
+    def _is_silent_note(n_text):
+        low_n = (n_text or "").strip().lower()
+        if not low_n:
+            return True
+        if any(err_k in low_n for err_k in ("ошибка", "не удалось", "не нашла", "не отправила", "не создала", "не остановила", "указание не применено", "превышает лимит", "⚠️")):
+            return False
+        return any(low_n.startswith(p) for p in _silent_prefixes)
+
+    important_notes = [n for n in dict.fromkeys(notes) if n and n.strip() and not _is_silent_note(n)]
+    had_action_tag = any(t in _action_tags for t, _ in matches)
     clean = cleaned_raw.strip()
-    if notes:
-        if clean and clean.lower().rstrip("!.") in {x.rstrip(".") for x in _short_acks} and all(n.strip().lower() in _short_acks for n in notes):
-            return (clean, dynamic_buttons)
-        dedup_notes = list(dict.fromkeys(n for n in notes if n and n.strip()))
-        clean = (clean + "\n\n" if clean else "") + "\n".join(dedup_notes)
-    return (clean or "Готово.", dynamic_buttons)
+
+    if important_notes:
+        out = (clean + "\n\n" if clean else "") + "\n".join(important_notes)
+        return (out, dynamic_buttons)
+    if had_action_tag:
+        return ("Хорошо", dynamic_buttons)
+    return (clean or "Хорошо", dynamic_buttons)
 
 
 # =============================================================================
@@ -3783,11 +3982,7 @@ def _handle_owner_delegation_intent(chat_id, text):
     if not label:
         return False
     if changed:
-        tg_send_text(
-            chat_id,
-            "Принято." if enable else "Остановила.",
-            keyboard=True,
-        )
+        tg_send_text(chat_id, "Хорошо", keyboard=True)
     return True
 
 
@@ -3836,32 +4031,49 @@ def _extract_wa_target_from_owner_text(text):
 
 def _compose_wa_outgoing_message(cid, label, intent_text, rules="", is_direct_send=False):
     c_style = get_contact_style(cid, label) or {}
+    global_style = (get_setting("wa_style", "живой, естественный") or "").strip()
     style_parts = []
+    if global_style:
+        style_parts.append(f"общий стиль: {global_style}")
     if c_style.get("salutation"):
         style_parts.append(f"обращение в духе «{c_style['salutation']}»")
     if c_style.get("tone"):
-        style_parts.append(f"тон: {c_style['tone']}")
+        style_parts.append(f"тон для контакта: {c_style['tone']}")
     if rules:
         style_parts.append(f"правила: {rules}")
-    style_line = "; ".join(style_parts) if style_parts else f"манера владельца ({get_setting('wa_style', 'живой, естественный')})"
+    style_line = "; ".join(style_parts) if style_parts else "живой, естественный"
+
+    already_greeted = has_recent_wa_greeting(cid) or has_recent_wa_outgoing(cid)
+    greeting_note = (
+        "КРИТИЧНО: В этом чате уже было приветствие или сообщение ранее. "
+        "НЕ здоровайся (никаких «привет», «добрый день», «здравствуйте», «доброе утро», «добрый вечер», «хорошего дня») "
+        "и НЕ представляйся заново. Пиши сразу по сути сообщения."
+        if already_greeted
+        else "Это первое сообщение в разговоре — можно один раз коротко и естественно поздороваться."
+    )
+    dash_note = (
+        "НЕ используй дефисы и тире («—», «–», «-») для разделения мыслей; пиши просто запятыми или точками."
+        if _wa_forbids_dashes(cid, label)
+        else ""
+    )
     mode_line = (
-        "Это стартовое сообщение по поручению с последующим диалогом."
+        "Это сообщение по поручению с возможным продолжением диалога."
         if not is_direct_send
-        else "Это разовое сообщение от лица владельца."
+        else "Это сообщение по просьбе владельца."
     )
     prompt = (
-        f"Смысл обращения от владельца: «{(intent_text or '').strip()}».\n"
-        f"Манера речи и стиль: {style_line}.\n"
+        f"Смысл сообщения от владельца: «{(intent_text or '').strip()}».\n"
+        f"Манера речи и стиль (строго соблюдай каждую деталь, включая от чьего лица писать): {style_line}.\n"
         f"{mode_line}\n"
-        f"Не копируй фразу владельца дословно и не оставляй её в виде сухого шаблона: "
-        f"возьми только суть обращения и манеру, а остальное (живое начало, уточнения, тёплые детали, "
-        f"естественное завершение) допиши сама от лица владельца. "
+        f"{greeting_note}\n"
+        f"{dash_note}\n"
+        f"Передай суть живо и естественно, точно соблюдая указанную модель общения и роль (если сказано писать от лица Николь, помощницы владельца, пиши от лица Николь). "
         f"Выведи ТОЛЬКО готовый текст сообщения для {label}, без кавычек, пояснений и обращений к владельцу."
     )
     msg_text, err = ask_ai("whatsapp", cid, prompt, allow_web=False, contact_name=label)
     if err or not msg_text:
         return ""
-    return _sanitize_wa_reply_leakage(msg_text).strip().strip("«»\"")
+    return _apply_wa_style_postfilters(cid, msg_text, contact_name=label).strip().strip("«»\"")
 
 
 def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
@@ -3886,7 +4098,7 @@ def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
         create_wa_task(cid, label, raw, rules=f"Стиль: {c_style.get('tone') or get_setting('wa_style', '')}")
     ok, res = wa_send_humanlike(cid, msg_text, delay_override=0.0)
     if ok:
-        return True, "Выполнила."
+        return True, "Хорошо"
     return True, f"Не удалось отправить ({label}): {res}"
 
 
@@ -3913,7 +4125,7 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
         if m_learn:
             fact = m_learn.group(1).strip()
             if fact and add_knowledge(fact):
-                tg_send_text(chat_id, f"🧠 Приняла в обучение: {fact}", keyboard=True)
+                tg_send_text(chat_id, "Хорошо", keyboard=True)
                 return
         if _handle_owner_delegation_intent(chat_id, text):
             return
@@ -3935,7 +4147,7 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
         if re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
             saved_c = save_contact_from_text(text, platform="telegram", chat_id=chat_id, sender_name=sender_name)
             if saved_c:
-                tg_send_text(chat_id, f"📒 Контакт сохранён: {', '.join(saved_c)}", keyboard=True)
+                tg_send_text(chat_id, "Хорошо", keyboard=True)
                 return
         m_wa_img = re.match(
             r"^(?:сделай|сгенерируй|нарисуй|создай)\s+(?:фото|картинку|изображение)\s+(?:и\s+)?(?:отправь|скинь|пришли)\s+(?:в\s+(?:wa|whatsapp|ватсап[е]?)\s+)?(.+?)\s*[:\-–—]\s*(.+)$",
@@ -3957,7 +4169,7 @@ def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", v
                 label = contact_label(cid, raw_target)
                 if ok:
                     log_message("whatsapp", cid, "Николь", "out", f"[фото] {prompt}"[:4000])
-                    tg_send_text(chat_id, f"🖼️ Фото отправлено в WA ({label}).", keyboard=True)
+                    tg_send_text(chat_id, "Хорошо", keyboard=True)
                 else:
                     tg_send_text(chat_id, f"⚠️ Ошибка отправки в WA ({label}): {res}", keyboard=True)
             return
@@ -4049,7 +4261,7 @@ def process_telegram_update(update):
                 ok, res = wa_send_humanlike(draft["chat_id"], draft["draft_text"], delay_override=0.0)
                 set_pending_wa_draft_status(draft["id"], "sent" if ok else "failed")
                 tg_answer_callback(cq_id, "Отправлено" if ok else "Ошибка")
-                tg_send_text(chat_id, "Выполнила." if ok else f"Ошибка: {res}", keyboard=True)
+                tg_send_text(chat_id, "Хорошо" if ok else f"Ошибка: {res}", keyboard=True)
                 return
             if data.startswith(("bcast_send:", "bcast_cancel:")):
                 action, raw_id = data.split(":", 1)
@@ -4481,6 +4693,8 @@ def _process_whatsapp_payload(payload):
                 "ТЕКСТ ОТВЕТА СОБЕСЕДНИКА:\n"
             )
             text = quote_block + body_part
+        was_first_incoming = not has_prior_wa_incoming(cid)
+        was_already_greeted = has_recent_wa_greeting(cid) or has_recent_wa_outgoing(cid)
         label = contact_label(cid, display_name)
         logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
         log_message("whatsapp", cid, label, "in", logged_text, wa_message_id=msg_id)
@@ -4500,14 +4714,14 @@ def _process_whatsapp_payload(payload):
 
         if delegated and (active_task or legacy_autoreply):
             with typing_heartbeat("whatsapp", cid):
-                reply, err = ask_wa_delegated_reply(cid, label, text, image_b64=image_b64, is_first_time=not has_prior_wa_incoming(cid))
+                reply, err = ask_wa_delegated_reply(cid, label, text, image_b64=image_b64, is_first_time=(was_first_incoming and not was_already_greeted))
                 if err:
                     enqueue_outbox("whatsapp", cid, {"text": text}, f"AI error: {err}", status="paused_ai")
                     notify_owner(f"⚠️ Ошибка WA ({label}): {err}", dedup_key=f"wa_err:{cid}", window_sec=300, critical=True)
                     return
                 need_owner_match = WA_NEED_OWNER_RE.search(reply or "")
                 raw_reply = WA_NEED_OWNER_RE.sub("", WA_DONE_RE.sub("", reply or "")).strip()
-                clean_reply = _sanitize_wa_reply_leakage(process_wa_media_tags(cid, raw_reply))
+                clean_reply = _apply_wa_style_postfilters(cid, process_wa_media_tags(cid, raw_reply, contact_name=label), contact_name=label)
                 extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                 clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
                 if clean_reply and not _is_wa_garbage_reply(clean_reply):
@@ -4826,6 +5040,11 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
 
 
 
