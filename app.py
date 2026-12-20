@@ -1853,10 +1853,10 @@ def flush_outbox_once(limit=25):
                     if not ai_err and reply:
                         need_owner_match = WA_NEED_OWNER_RE.search(reply or "")
                         raw_reply = WA_NEED_OWNER_RE.sub("", WA_DONE_RE.sub("", reply or "")).strip()
-                        clean_reply = _apply_wa_style_postfilters(target, process_wa_media_tags(target, raw_reply, contact_name=contact_label(target, target)), contact_name=contact_label(target, target))
+                        clean_reply = _apply_wa_style_postfilters(target, process_wa_media_tags(target, raw_reply, contact_name=contact_label(target, target)), contact_name=contact_label(target, target), has_media_image=False)
                         extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                         clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
-                        if clean_reply and not _is_wa_garbage_reply(clean_reply):
+                        if clean_reply and not _is_wa_garbage_reply(clean_reply) and not _wa_has_recent_duplicate_reply(target, clean_reply):
                             ok, err = wa_send_message(target, clean_reply, _allow_queue=False)
                         else:
                             ok = True
@@ -2925,6 +2925,49 @@ _OWNER_ADDR_RE = re.compile(
 )
 
 
+
+_WA_MEDIA_REFUSAL_RE = re.compile(
+    r"(?:вместо картинки[^\n]*\[стикер\]|не вижу[^\n]*(?:стикер|картинк|фото|изображен)|"
+    r"отображается только[^\n]*\[стикер\]|ответила наугад|прислать его скриншотом|"
+    r"не могу просмотреть[^\n]*(?:стикер|картинк|фото))",
+    re.I,
+)
+
+
+def _is_wa_media_refusal(text):
+    return bool(_WA_MEDIA_REFUSAL_RE.search((text or "").strip()))
+
+
+def _wa_has_recent_duplicate_reply(chat_id, text, window_seconds=25):
+    cid = normalize_wa_chat_id(chat_id)
+    candidate = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not cid or not candidate:
+        return False
+    aliases = resolve_wa_chat_aliases(cid) or [cid]
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(5, int(window_seconds)))).isoformat()
+    placeholders = ",".join("?" for _ in aliases)
+    try:
+        with db(_backup=False) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT text FROM messages
+                WHERE platform='whatsapp' AND direction='out'
+                  AND chat_id IN ({placeholders}) AND created_at >= ?
+                ORDER BY id DESC LIMIT 6
+                """,
+                (*aliases, cutoff),
+            ).fetchall()
+        for r in rows:
+            prev = re.sub(r"\s+", " ", (r["text"] or "").strip().lower())
+            if prev == candidate:
+                return True
+            if len(candidate) >= 24 and (candidate[:40] in prev or prev[:40] in candidate):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _is_wa_garbage_reply(text):
     s = (text or "").strip().lower()
     if not s or s in {"готово.", "готово", "ок", "окей", "---"}:
@@ -3099,7 +3142,7 @@ def has_recent_wa_greeting(chat_id, hours=18):
     return False
 
 
-def _apply_wa_style_postfilters(chat_id, text, contact_name=""):
+def _apply_wa_style_postfilters(chat_id, text, contact_name="", has_media_image=False):
     out = _sanitize_wa_reply_leakage(text)
     if not out:
         return ""
@@ -3107,6 +3150,8 @@ def _apply_wa_style_postfilters(chat_id, text, contact_name=""):
     esc_matches = WA_NEED_OWNER_RE.findall(out)
     body = WA_NEED_OWNER_RE.sub("", out).strip()
     if body:
+        if has_media_image and _is_wa_media_refusal(body):
+            return ""
         if has_recent_wa_greeting(chat_id):
             body = _strip_repeated_wa_greeting(body)
         if _wa_forbids_dashes(chat_id, contact_name):
@@ -4835,7 +4880,8 @@ def _process_whatsapp_payload(payload):
         was_first_incoming = not has_prior_wa_incoming(cid)
         was_already_greeted = has_recent_wa_greeting(cid) or has_recent_wa_outgoing(cid)
         label = contact_label(cid, display_name)
-        logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
+        media_note = " [изображение приложено]" if (image_b64 and mtype in ("stickerMessage", "imageMessage")) else ""
+        logged_text = (("[изменено] " if event_type == "editedMessage" else "") + text + media_note)
         log_message("whatsapp", cid, label, "in", logged_text, wa_message_id=msg_id)
         if raw_reply_body and re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", raw_reply_body, re.I):
             save_contact_from_text(raw_reply_body, platform="whatsapp", chat_id=cid, sender_name=label)
@@ -4858,12 +4904,20 @@ def _process_whatsapp_payload(payload):
                     enqueue_outbox("whatsapp", cid, {"text": text}, f"AI error: {err}", status="paused_ai")
                     notify_owner(f"⚠️ Ошибка WA ({label}): {err}", dedup_key=f"wa_err:{cid}", window_sec=300, critical=True)
                     return
+                has_media_img = bool(image_b64)
                 need_owner_match = WA_NEED_OWNER_RE.search(reply or "")
                 raw_reply = WA_NEED_OWNER_RE.sub("", WA_DONE_RE.sub("", reply or "")).strip()
-                clean_reply = _apply_wa_style_postfilters(cid, process_wa_media_tags(cid, raw_reply, contact_name=label), contact_name=label)
+                clean_reply = _apply_wa_style_postfilters(
+                    cid,
+                    process_wa_media_tags(cid, raw_reply, contact_name=label),
+                    contact_name=label,
+                    has_media_image=has_media_img,
+                )
                 extra_owner_match = WA_NEED_OWNER_RE.search(clean_reply or "")
                 clean_reply = WA_NEED_OWNER_RE.sub("", clean_reply or "").strip()
                 if clean_reply and not _is_wa_garbage_reply(clean_reply):
+                    if _wa_has_recent_duplicate_reply(cid, clean_reply, window_seconds=25):
+                        return
                     ok, res = wa_send_humanlike(cid, clean_reply)
                     if ok and get_setting("wa_mirror_delegated_to_tg", "0") == "1":
                         notify_owner(f"📤 WA · {label}: {clean_reply}", dedup_key=f"wa_m:{cid}", window_sec=30)
@@ -5179,6 +5233,10 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
 
 
 
