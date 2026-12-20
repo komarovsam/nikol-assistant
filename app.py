@@ -166,12 +166,17 @@ def _request_with_retry(method, url, retries=2, timeout=REQUEST_TIMEOUT, **kwarg
 # =============================================================================
 # DATABASE & MIGRATIONS
 # =============================================================================
+def _norm_text_ru(value):
+    return str(value or "").strip().lower().replace("ё", "е")
+
+
 def _open_db_connection(path=None):
     target_path = path or DB_PATH
     parent = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(target_path, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.create_function("lower", 1, lambda s: s.lower().replace("ё", "е") if isinstance(s, str) else s)
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -1047,13 +1052,19 @@ def set_wa_chat_delegated_full(chat_id, enabled=True, contact_name=""):
     return canon, changed
 
 
+def _strip_wa_display_suffix(value):
+    s = (value or "").strip()
+    s = re.sub(r"\s*\((?:whatsapp|wa|telegram|tg)\)\s*$", "", s, flags=re.I)
+    return s.strip(" «»\"'")
+
+
 def resolve_contact_chat(target):
-    target = (target or "").strip()
+    target = _strip_wa_display_suffix(target)
     if not target:
         return "", "Не указан собеседник."
     if is_all_chats_target(target):
         return "all", ""
-    low = target.lower()
+    low = _norm_text_ru(target)
     if low in {"им", "их", "им всем", "ему", "ему же", "ей", "ей же", "им же"}:
         mentioned = get_last_mentioned_contacts()
         if mentioned:
@@ -1062,14 +1073,14 @@ def resolve_contact_chat(target):
     if direct:
         return direct, ""
     tokens = [
-        t.lower()
+        _norm_text_ru(t)
         for t in re.findall(r"[а-яёa-z0-9]{3,}", target)
-        if t.lower() not in {"жене", "жена", "мужу", "муж", "контакту", "для", "с", "у", "им", "ему", "ей"}
+        if _norm_text_ru(t) not in {"жене", "жена", "мужу", "муж", "контакту", "для", "с", "у", "им", "ему", "ей"}
     ]
-    pat_target = f"%{_escape_like(target.lower())}%"
+    pat_target = f"%{_escape_like(low)}%"
     with db(_backup=False) as conn:
         rows = conn.execute(
-            "SELECT name,phone,chat_id,role_note FROM contacts WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(role_note) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 20",
+            "SELECT name,phone,chat_id,role_note FROM contacts WHERE lower(name) LIKE ? ESCAPE '\\' OR lower(role_note) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 30",
             (pat_target, pat_target),
         ).fetchall()
         if not rows and tokens:
@@ -1079,7 +1090,7 @@ def resolve_contact_chat(target):
                 p = f"%{_escape_like(t)}%"
                 params.extend([p, p])
             rows = conn.execute(
-                f"SELECT name,phone,chat_id,role_note FROM contacts WHERE {like_clauses} ORDER BY updated_at DESC LIMIT 20",
+                f"SELECT name,phone,chat_id,role_note FROM contacts WHERE {like_clauses} ORDER BY updated_at DESC LIMIT 30",
                 params,
             ).fetchall()
     matches = []
@@ -1092,14 +1103,14 @@ def resolve_contact_chat(target):
         remember_mentioned_contacts(unique)
         return unique[0][1], ""
     if len(unique) > 1:
-        t_low = target.lower().strip()
+        t_low = low
         # Отсекаем ложные совпадения подстроки (например «сын» внутри «Ерсын» / «Жанылсын»).
         word_pat = re.compile(rf"(?<!\w){re.escape(t_low)}(?!\w)", re.I)
         row_map = {}
         for row in rows:
             cid_r = normalize_wa_chat_id(row["chat_id"] or row["phone"])
             if cid_r and not cid_r.endswith("@g.us"):
-                row_map[cid_r] = (row["name"] or "", row["role_note"] or "")
+                row_map[cid_r] = (_norm_text_ru(row["name"]), _norm_text_ru(row["role_note"]))
         wb_matches = [
             m for m in unique
             if word_pat.search(row_map.get(m[1], ("", ""))[0])
@@ -1109,18 +1120,69 @@ def resolve_contact_chat(target):
             remember_mentioned_contacts(wb_matches)
             return wb_matches[0][1], ""
         pool = wb_matches if wb_matches else unique
-        exact = [m for m in pool if t_low == (m[0] or "").strip().lower()]
+        exact = [m for m in pool if t_low == _norm_text_ru(m[0])]
         if len(exact) == 1:
             remember_mentioned_contacts(exact)
             return exact[0][1], ""
         options = ", ".join(dict.fromkeys(name for name, _ in pool[:5]))
         return "", f"Нашла несколько контактов: {options}. Уточни имя."
+
+    # 1) Поиск по всем полям contacts, а также в истории WA (messages, wa_outbox_log, wa_tasks)
     extra_hits = lookup_contact_anywhere(target)
-    for row in extra_hits:
+    if len(extra_hits) == 1:
+        row = extra_hits[0]
         cid = normalize_wa_chat_id(row.get("chat_id") or row.get("phone") or "")
         if cid and not cid.endswith("@g.us"):
             remember_mentioned_contacts([(row.get("name") or cid, cid)])
             return cid, ""
+    elif len(extra_hits) > 1:
+        uniq_extra = []
+        seen_cids = set()
+        for row in extra_hits:
+            cid = normalize_wa_chat_id(row.get("chat_id") or row.get("phone") or "")
+            if cid and not cid.endswith("@g.us") and cid not in seen_cids:
+                seen_cids.add(cid)
+                uniq_extra.append((row.get("name") or cid, cid))
+        if len(uniq_extra) == 1:
+            remember_mentioned_contacts(uniq_extra)
+            return uniq_extra[0][1], ""
+        if len(uniq_extra) > 1:
+            exact = [m for m in uniq_extra if low == _norm_text_ru(m[0])]
+            if len(exact) == 1:
+                remember_mentioned_contacts(exact)
+                return exact[0][1], ""
+            options = ", ".join(dict.fromkeys(name for name, _ in uniq_extra[:5]))
+            return "", f"Нашла несколько контактов: {options}. Уточни имя."
+
+    # 2) Проверка сохранённых фактов в knowledge (например: "жена — Душа Моя")
+    with db(_backup=False) as conn:
+        k_rows = conn.execute(
+            "SELECT fact FROM knowledge WHERE lower(fact) LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 30",
+            (pat_target,),
+        ).fetchall()
+        all_contacts = conn.execute("SELECT name, phone, chat_id FROM contacts ORDER BY updated_at DESC LIMIT 300").fetchall()
+    for kr in k_rows:
+        fact_raw = kr["fact"] or ""
+        fact_norm = _norm_text_ru(fact_raw)
+        # Если в факте есть номер телефона
+        m_phone = re.search(r"(?:\+?7|8)[\s\-\()]*(?:\d[\s\-\()]*){9,10}", fact_raw)
+        if m_phone:
+            cid_p = normalize_wa_chat_id(m_phone.group(0))
+            if cid_p and not cid_p.endswith("@g.us"):
+                remember_mentioned_contacts([(contact_label(cid_p, target), cid_p)])
+                return cid_p, ""
+        # Если в факте упомянуто имя существующего контакта
+        matched_from_fact = []
+        for c in all_contacts:
+            c_name = (c["name"] or "").strip()
+            c_name_norm = _norm_text_ru(c_name)
+            cid_c = normalize_wa_chat_id(c["chat_id"] or c["phone"])
+            if cid_c and not cid_c.endswith("@g.us") and len(c_name_norm) >= 3 and c_name_norm in fact_norm:
+                matched_from_fact.append((c_name, cid_c))
+        if len(set(cid_x for _, cid_x in matched_from_fact)) == 1:
+            remember_mentioned_contacts([matched_from_fact[0]])
+            return matched_from_fact[0][1], ""
+
     return "", "Не нашла этот контакт. Уточни имя."
 
 
@@ -1346,12 +1408,14 @@ def save_contact_from_text(text, platform="telegram", chat_id="", sender_name=""
 
 
 def lookup_contact_anywhere(query):
-    q = (query or "").strip()
+    q = _strip_wa_display_suffix(query)
     if not q:
         return []
-    low = q.lower().lstrip("@")
+    low = _norm_text_ru(q).lstrip("@")
     digits = normalize_phone(q)
     pat = f"%{_escape_like(low)}%"
+    results = []
+    seen_cids = set()
     with db(_backup=False) as conn:
         rows = conn.execute(
             """
@@ -1361,11 +1425,62 @@ def lookup_contact_anywhere(query):
                OR lower(tg_username) LIKE ? ESCAPE '\\'
                OR lower(chat_id) LIKE ? ESCAPE '\\'
                OR (? != '' AND length(?) >= 7 AND phone LIKE ? ESCAPE '\\')
-            ORDER BY updated_at DESC LIMIT 20
+            ORDER BY updated_at DESC LIMIT 30
             """,
             (pat, pat, pat, pat, digits, digits, f"%{_escape_like(digits)}%"),
         ).fetchall()
-    return [dict(r) for r in rows]
+        for r in rows:
+            d = dict(r)
+            cid = normalize_wa_chat_id(d.get("chat_id") or d.get("phone") or "")
+            if cid:
+                seen_cids.add(cid)
+            results.append(d)
+
+        # Fallback: имена, встречавшиеся в исходящих WA, поручениях и входящих сообщениях WA
+        wa_task_rows = conn.execute(
+            """
+            SELECT contact_name AS name, chat_id FROM wa_tasks
+            WHERE lower(contact_name) LIKE ? ESCAPE '\\'
+            ORDER BY id DESC LIMIT 10
+            """,
+            (pat,),
+        ).fetchall()
+        for r in wa_task_rows:
+            cid = normalize_wa_chat_id(r["chat_id"] or "")
+            if cid and not cid.endswith("@g.us") and cid not in seen_cids:
+                seen_cids.add(cid)
+                results.append({"name": r["name"] or cid, "chat_id": cid, "phone": cid.split("@")[0] if cid.endswith("@c.us") else "", "role_note": "wa_tasks"})
+
+        wa_out_rows = conn.execute(
+            """
+            SELECT contact_name AS name, chat_id FROM wa_outbox_log
+            WHERE lower(contact_name) LIKE ? ESCAPE '\\'
+            ORDER BY id DESC LIMIT 10
+            """,
+            (pat,),
+        ).fetchall()
+        for r in wa_out_rows:
+            cid = normalize_wa_chat_id(r["chat_id"] or "")
+            if cid and not cid.endswith("@g.us") and cid not in seen_cids:
+                seen_cids.add(cid)
+                results.append({"name": r["name"] or cid, "chat_id": cid, "phone": cid.split("@")[0] if cid.endswith("@c.us") else "", "role_note": "wa_outbox"})
+
+        wa_msg_rows = conn.execute(
+            """
+            SELECT sender_name AS name, chat_id FROM messages
+            WHERE platform='whatsapp' AND direction='in'
+              AND lower(sender_name) LIKE ? ESCAPE '\\'
+              AND chat_id NOT LIKE '%@g.us'
+            ORDER BY id DESC LIMIT 15
+            """,
+            (pat,),
+        ).fetchall()
+        for r in wa_msg_rows:
+            cid = normalize_wa_chat_id(r["chat_id"] or "")
+            if cid and not cid.endswith("@g.us") and cid not in seen_cids:
+                seen_cids.add(cid)
+                results.append({"name": r["name"] or cid, "chat_id": cid, "phone": cid.split("@")[0] if cid.endswith("@c.us") else "", "role_note": "wa_messages"})
+    return results
 
 
 # =============================================================================
@@ -1985,6 +2100,7 @@ def dispatch_wa_escalation(chat_id, label, need_owner_match, extra_owner_match):
         parts.append(extra_owner_match.group(1).strip())
     clean_parts = list(dict.fromkeys(p for p in parts if p))
     if clean_parts:
+        remember_mentioned_contacts([(label, chat_id)])
         notify_owner(
             f"🙋 Лично по тебе в WA ({label}): {' / '.join(clean_parts)}",
             dedup_key=f"wa_q:{chat_id}",
@@ -4710,6 +4826,13 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
+
+
 
 
 
