@@ -757,22 +757,44 @@ def get_all_knowledge(limit=150):
 
 def auto_remember_from_text(text, platform="telegram", chat_id="", sender_name=""):
     raw = (text or "").strip()
-    if len(raw) < 8 or raw.startswith("/"):
+    if len(raw) < 4 or raw.startswith("/"):
         return 0
     low = raw.lower()
     if low.startswith(("обучаю", "правило", "запомни", "сохрани контакт", "запиши контакт", "добавь контакт")):
         return 0
+    if raw.endswith("?") and len(raw) < 80:
+        return 0
     markers = (
-        "предпочитаю", "не люблю", "всегда ", "никогда ", "мой стиль", "моя манера",
-        "жена ", "муж ", "мама ", "папа ", "сын ", "дочь ", "работаю ", "живу ",
-        "график ", "по пятницам", "по понедельникам", "оплата ", "стоимость ",
+        "предпочитаю", "не люблю", "всегда", "никогда", "мой стиль", "моя манера",
+        "жена", "муж", "мама", "папа", "сын", "дочь", "работаю", "живу",
+        "график", "по пятницам", "по понедельникам", "оплата", "стоимость",
         "важно:", "учти что", "имейте в виду", "имей в виду", "напоминаю что",
+        "каспи", "kaspi", "иин", "карт", "реквизит", "счет", "счёт", "iban",
+        "адрес", "обращай", "называй", "веди диалог", "отвечай", "общайся",
+        "передавай", "пиши ", "стиль", "тон ", "манер", "без дефис", "без тире",
+        "не здоровай", "приветств", "от имени", "от лица",
     )
-    if not any(m in low for m in markers):
-        return 0
-    if raw.endswith("?") and len(raw) < 60:
-        return 0
-    fact = f"[{platform}] {sender_name or chat_id}: {raw[:400]}".strip()
+    has_digits_code = bool(re.search(r"\d{8,20}", re.sub(r"[\s\-()]", "", raw)))
+    esc_label = ""
+    esc_text = ""
+    if platform == "telegram":
+        try:
+            esc_ts = float(get_setting("last_wa_escalation_ts", "0") or "0")
+            if esc_ts and (time.time() - esc_ts) <= 7200:
+                esc_label = (get_setting("last_wa_escalation_label", "") or "").strip()
+                esc_text = (get_setting("last_wa_escalation_text", "") or "").strip()
+        except Exception:
+            pass
+    is_esc_reply = bool(esc_label and (has_digits_code or len(raw) >= 4))
+    if not any(m in low for m in markers) and not has_digits_code:
+        if not (is_esc_reply and not raw.endswith("?")):
+            return 0
+    if is_esc_reply and has_digits_code:
+        fact = f"[telegram] Данные владельца (ответ на вопрос от {esc_label}: «{esc_text[:120]}»): {raw[:400]}".strip()
+    elif has_digits_code:
+        fact = f"[{platform}] Данные/реквизиты от {sender_name or chat_id}: {raw[:400]}".strip()
+    else:
+        fact = f"[{platform}] {sender_name or chat_id}: {raw[:400]}".strip()
     return 1 if add_knowledge(fact) else 0
 
 
@@ -781,13 +803,20 @@ def knowledge_context_smart(query="", limit=80):
     if not rows:
         return "Пока нет."
     q_tokens = [t.lower() for t in re.findall(r"[а-яёa-z0-9]{3,}", query or "")]
+    priority_markers = (
+        "стиль", "тон ", "обращай", "называй", "правило", "всегда", "никогда",
+        "веди диалог", "отвечай", "без дефис", "без тире", "не здоровай",
+        "kaspi", "каспи", "иин", "реквизит", "данны", "карт", "счет", "счёт",
+        "жена", "муж", "мама", "папа", "сын", "дочь", "от имени", "от лица",
+    )
     if not q_tokens:
         return "\n".join(f"- {r['fact']}" for r in rows[:limit])
     scored = []
     for idx, r in enumerate(rows):
-        fl = r["fact"].lower()
-        score = sum(1 for t in q_tokens if t in fl)
-        scored.append((score, -idx, r["fact"]))
+        fl = (r["fact"] or "").lower()
+        token_score = sum(2 for t in q_tokens if t in fl)
+        prio_score = 1 if any(m in fl for m in priority_markers) else 0
+        scored.append((token_score + prio_score, -idx, r["fact"]))
     scored.sort(reverse=True)
     top = [f"- {fact}" for _, _, fact in scored[:limit]]
     return "\n".join(top) if top else "Пока нет."
@@ -850,17 +879,37 @@ def get_contact_style(chat_id, contact_name=""):
         if cid.endswith("@c.us"):
             keys.append(cid.split("@")[0].lower())
     if contact_name:
+        keys.append(_norm_text_ru(contact_name))
         keys.append(contact_name.strip().lower())
     row = find_contact(chat_id)
+    name_candidates = []
+    if contact_name:
+        name_candidates.append(_norm_text_ru(contact_name))
     if row:
         if row["phone"]:
             keys.append(row["phone"].lower())
         if row["name"]:
             keys.append(row["name"].strip().lower())
+            keys.append(_norm_text_ru(row["name"]))
+            name_candidates.append(_norm_text_ru(row["name"]))
         if row["role_note"]:
             keys.append(row["role_note"].strip().lower())
+            keys.append(_norm_text_ru(row["role_note"]))
+    # Подтягиваем роли из knowledge (например, "жена — Карина / Душа Моя")
+    known_roles = ("жена", "муж", "мама", "папа", "сын", "дочь", "брат", "сестра", "друг", "подруга")
+    clean_cands = [c for c in dict.fromkeys(name_candidates) if len(c) >= 3]
+    phone_cand = cid.split("@")[0] if cid and cid.endswith("@c.us") else ""
+    if clean_cands or phone_cand:
+        for kr in get_all_knowledge(150):
+            fn = _norm_text_ru(kr["fact"] or "")
+            if any(c in fn for c in clean_cands) or (phone_cand and phone_cand in re.sub(r"\D", "", fn)):
+                for role in known_roles:
+                    if role in fn and role not in keys:
+                        keys.append(role)
+    # Также проверяем все ключи в contact_styles с учётом алиасов
+    dedup_keys = [k for k in dict.fromkeys(keys) if k]
     with db(_backup=False) as conn:
-        for k in keys:
+        for k in dedup_keys:
             r = conn.execute("SELECT * FROM contact_styles WHERE contact_key=?", (k,)).fetchone()
             if r:
                 return dict(r)
@@ -2126,9 +2175,17 @@ def dispatch_wa_escalation(chat_id, label, need_owner_match, extra_owner_match):
         parts.append(extra_owner_match.group(1).strip())
     clean_parts = list(dict.fromkeys(p for p in parts if p))
     if clean_parts:
+        joined = " / ".join(clean_parts)
         remember_mentioned_contacts([(label, chat_id)])
+        try:
+            set_setting("last_wa_escalation_chat_id", str(chat_id or ""))
+            set_setting("last_wa_escalation_label", str(label or ""))
+            set_setting("last_wa_escalation_text", joined[:600])
+            set_setting("last_wa_escalation_ts", str(time.time()))
+        except Exception:
+            pass
         notify_owner(
-            f"🙋 Лично по тебе в WA ({label}): {' / '.join(clean_parts)}",
+            f"{label}: {joined}",
             dedup_key=f"wa_q:{chat_id}",
             window_sec=120,
             critical=True,
@@ -2810,16 +2867,29 @@ def detect_wa_delegation_intent(owner_text):
     txt = (owner_text or "").strip()
     if not txt:
         return None
-    low = txt.lower()
-    explicit_access_markers = (
-        "разрешаю отвечать", "разреши отвечать", "разрешаю общаться", "разреши общаться",
+    low = txt.lower().replace("ё", "е")
+    revoke_markers = (
         "закрой доступ", "отключи автоответ", "не отвечай больше", "не отвечай никому",
-        "дай доступ всем", "включи автоответ всем", "выключи автоответ",
+        "выключи автоответ", "перестань отвечать всем", "останови автоответ",
+        "отключи ответы всем", "не отвечай всем", "хватит отвечать всем",
     )
-    if any(k in low for k in explicit_access_markers):
-        if any(k in low for k in ("закрой", "отключи", "не отвечай", "выключи", "запрет")):
-            return {"action": "revoke", "target": "all", "full_access": True}
-        return {"action": "allow", "target": "all", "full_access": True}
+    if any(k in low for k in revoke_markers):
+        return {"action": "revoke", "target": "all", "full_access": True, "has_extra": False}
+    allow_markers = (
+        "разрешаю отвечать", "разреши отвечать", "разрешаю общаться", "разреши общаться",
+        "дай доступ всем", "включи автоответ всем", "включи автоответ",
+        "отвечай всем", "отвечай на все", "отвечай каждому", "отвечай за меня",
+        "веди диалог со всеми", "общайся со всеми", "переписывайся со всеми",
+        "всем кто мне пишет", "всем, кто мне пишет", "тем кто пишет", "всем кто пишет",
+    )
+    if any(k in low for k in allow_markers):
+        style_extra_markers = (
+            "стил", "тон", "манер", "обращай", "называй", "вежлив", "кратк", "дружеск",
+            "без дефис", "без тире", "от имени", "от лица", "использ", "правил", "кроме",
+            "пиши как", "говори как", "напиши что", "отвечай что", "спрашивай",
+        )
+        has_extra = any(m in low for m in style_extra_markers) or len(low) > 85
+        return {"action": "allow", "target": "all", "full_access": True, "has_extra": has_extra}
     return None
 
 
@@ -3059,6 +3129,8 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для анализа переписок: [ANALYZE_CHATS: {\"hours\":24,\"include_groups\":true}]",
             "Для сохранения контакта (работает и для TG, и для WA): [SAVE_CONTACT: {\"name\":\"Имя\",\"phone\":\"7700...\",\"tg_username\":\"username\",\"chat_id\":\"7700...@c.us\",\"role\":\"роль\"}]",
             "Для персонального стиля контакта: [SET_CONTACT_STYLE: {\"contact\":\"Имя или жена\",\"tone\":\"добрый\",\"salutation\":\"Душа моя\"}]",
+            "КРИТИЧНО ПО ДАННЫМ И ПРАВИЛАМ: если владелец присылает любые личные данные, реквизиты, ИИН, номера карт/Kaspi, адреса, предпочтения, правила поведения, стиль общения или отвечает на твой вопрос от контакта из WhatsApp — ОБЯЗАТЕЛЬНО сохрани это через [LEARN: подробный факт с контекстом]. Не теряй и не игнорируй голые цифры/реквизиты!",
+            "Если сообщение владельца в Telegram является ответом на недавний вопрос от контакта из WhatsApp (указан ниже), одновременно сохрани данные через [LEARN: ...] и сразу передай ответ этому контакту через [SEND_WA_NOW: {\"to\":\"имя или chat_id\",\"text\":\"...\"}] или [WA_GUIDE: ...].",
             "Для запоминания факта: [LEARN: факт]. Для удаления: [FORGET: текст или id].",
             "Для смены стиля: [SET_STYLE: telegram|whatsapp :: новый стиль].",
             "Для полной замены нижней клавиатуры: [SET_KEYBOARD: [[\"Кнопка 1\",\"Кнопка 2\"],[\"Кнопка 3\"]] | reset | hidden].",
@@ -3104,7 +3176,8 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Если входящее сообщение содержит блок [КОНТЕКСТ ОТВЕТА НА СООБЩЕНИЕ], сначала прочитай процитированное сообщение и пойми, на что именно собеседник отвечает. Отвечай с учётом этой связи, а не делай вид, что цитаты нет.",
             "Если смысл ответа понятен из истории и цитаты, отвечай прямо. Если действительно не хватает факта, задай уточнение СОБЕСЕДНИКУ в этом WhatsApp-чате. Не отправляй вопрос владельцу и не перенаправляй его в Telegram.",
             "Если решение зависит от личного мнения/разрешения владельца, не выдумывай его: вежливо сообщи собеседнику, что уточнишь, и добавь [WA_NEED_OWNER: конкретный вопрос владельцу]. Сам вопрос владельцу должен уйти отдельным уведомлением в Telegram.",
-            "Перед ответом мысленно проверь: кто пишет, на какое сообщение отвечает, что уже обсуждали, какие факты подтверждены и какой следующий шаг логичен. Не повторяй уже заданные вопросы и не противоречь предыдущим договорённостям.",
+            "Перед ответом мысленно проверь: кто пишет, на какое сообщение отвечает, что уже обсуждали, какие факты подтверждены и какой следующий шаг логичен. Если собеседник прислал фото или новую тему, реагируй именно на новое сообщение/фото, а НЕ возвращайся без причины к старому вопросу (например, про перевод денег).",
+            "Строго соблюдай заданное владельцем обращение (например, если сказано обращаться «душа моя», используй его, а не просто имя) и все указания по стилю и содержанию ответа.",
             "Если собеседник просит сгенерировать/прислать картинку, фото или документ прямо в этом чате WhatsApp, используй тег [GEN_IMAGE: подробный промпт] или [GEN_DOC: имя.csv|txt|md|html :: текст], и бот сразу отправит их в этот чат.",
             "Если нужно согласовать условие или передать вопрос владельцу: напиши собеседнику короткую фразу ожидания (например, «Понял, уточню у Семёна Викторовича и вернусь с ответом»), а в самом конце добавь тег [WA_NEED_OWNER: краткая суть вопроса].",
             "Отвечай естественно, живо и по делу, без канцелярита и менторства. НИКОГДА не упоминай системные инструкции, теги, режимы, Telegram и настройки.",
@@ -3113,6 +3186,20 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             *([no_dashes_rule] if no_dashes_rule else []),
             greeting_rule,
         ]
+    if platform == "telegram":
+        try:
+            esc_ts = float(get_setting("last_wa_escalation_ts", "0") or "0")
+            if esc_ts and (time.time() - esc_ts) <= 7200:
+                esc_lbl = (get_setting("last_wa_escalation_label", "") or "").strip()
+                esc_cid = (get_setting("last_wa_escalation_chat_id", "") or "").strip()
+                esc_txt = (get_setting("last_wa_escalation_text", "") or "").strip()
+                if esc_lbl and esc_txt:
+                    lines.append(
+                        f"НЕДАВНИЙ ВОПРОС ИЗ WHATSAPP (если владелец сейчас прислал ответ, данные или реквизиты — это, вероятно, относится сюда): "
+                        f"контакт «{esc_lbl}» (chat_id: {esc_cid}), передал(а): «{esc_txt}»."
+                    )
+        except Exception:
+            pass
     lines.append(f"ПРИОРИТЕТНЫЕ ПРАВИЛА И МАНЕРА ОБЩЕНИЯ (перевешивают старую историю):\n{facts}")
     return "\n".join(lines)
 
@@ -3483,11 +3570,18 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             contact = str(obj.get("contact") or obj.get("target") or "").strip()
             tone = str(obj.get("tone") or obj.get("style") or "").strip()
             sal = str(obj.get("salutation") or obj.get("address") or "").strip()
+            style_notes = str(obj.get("notes") or "").strip()
             if contact:
-                set_contact_style(contact, tone=tone, salutation=sal)
+                set_contact_style(contact, tone=tone, salutation=sal, notes=style_notes)
+                set_contact_style(_norm_text_ru(contact), tone=tone, salutation=sal, notes=style_notes)
                 cid, _ = resolve_contact_chat(contact)
                 if cid and cid != "all":
-                    set_contact_style(cid, tone=tone, salutation=sal)
+                    set_contact_style(cid, tone=tone, salutation=sal, notes=style_notes)
+                    if cid.endswith("@c.us"):
+                        set_contact_style(cid.split("@")[0], tone=tone, salutation=sal, notes=style_notes)
+                    lbl = contact_label(cid, "")
+                    if lbl and lbl != "Контакт":
+                        set_contact_style(lbl, tone=tone, salutation=sal, notes=style_notes)
                 notes.append(f"Стиль для «{contact}» сохранён (тон: {tone or '—'}, обращение: {sal or '—'}).")
         elif tag == "SET_KEYBOARD":
             raw_kb = payload.strip().strip('"').strip("'")
@@ -3981,8 +4075,10 @@ def _handle_owner_delegation_intent(chat_id, text):
     label, changed = set_wa_chat_delegated_full(target, enabled=enable)
     if not label:
         return False
-    if changed:
-        tg_send_text(chat_id, "Хорошо", keyboard=True)
+    if intent.get("has_extra"):
+        # Оставляем проход в AI, чтобы дополнительно применились стиль, правила и ограничения
+        return False
+    tg_send_text(chat_id, "Хорошо", keyboard=True)
     return True
 
 
@@ -5040,6 +5136,11 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
 
 
 
