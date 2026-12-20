@@ -134,6 +134,18 @@ _ALLOWED_TABLES = {
 }
 
 
+def _detect_image_mime(raw_bytes):
+    if not raw_bytes:
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
+
+
 def _escape_like(value):
     return (
         (value or "")
@@ -1144,6 +1156,20 @@ def resolve_contact_chat(target):
         mentioned = get_last_mentioned_contacts()
         if mentioned:
             return mentioned[0][1], ""
+    role_priority_cid = ""
+    if low in {"жена", "жене", "жену", "супруга", "супруге", "муж", "мужу", "мама", "маме", "папа", "папе"}:
+        for kr in get_all_knowledge(100):
+            fn = _norm_text_ru(kr["fact"] or "")
+            if low[:4] in fn:
+                m_phone = re.search(r"(?:\+?7|8)[\s\-()]*(?:\d[\s\-()]*){9,10}", kr["fact"] or "")
+                if m_phone:
+                    cand = normalize_wa_chat_id(m_phone.group(0))
+                    if cand and not cand.endswith("@g.us"):
+                        role_priority_cid = cand
+                        break
+    if role_priority_cid:
+        remember_mentioned_contacts([(contact_label(role_priority_cid, target), role_priority_cid)])
+        return role_priority_cid, ""
     direct = normalize_wa_chat_id(target)
     if direct:
         return direct, ""
@@ -3120,7 +3146,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для генерации и отправки картинки/фото сразу в WhatsApp используй: [SEND_WA_IMAGE: {\"to\":\"имя, роль или номер\",\"prompt\":\"описание картинки или фото\",\"caption\":\"подпись (опционально)\"}]",
             "Тег [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}] используй только если владелец сам попросил черновик/проверку.",
             "Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.",
-            "В Telegram на любые команды, правила, запоминание, смену стиля, сохранение контактов и поручения отвечай ТОЛЬКО одним словом: «Хорошо». Не добавляй смайлы, имя, отчёты, повторы правил, фразы вроде «Стиль обновлён», «Запомнила», «Выполнила», «Принято» и не перечисляй сделанные задачи.",
+            "В Telegram отвечай содержательно и по делу: кратко анализируй задачу владельца, что именно сделано или учтено, кому адресовано действие и какой следующий шаг (без воды и канцелярита). Если есть неоднозначность контакта или не хватает данных — прямо укажи варианты и попроси уточнить.",
             f"Текущий стиль WhatsApp (при обновлении через SET_STYLE сохраняй прежние актуальные требования и добавляй новые, если владелец явно не попросил сбросить стиль): {get_setting('wa_style', '')}",
             "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
             "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
@@ -3216,7 +3242,11 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
     if user_text:
         content.append({"type": "input_text", "text": user_text})
     if image_b64:
-        content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{image_b64}"})
+        try:
+            _img_mime = _detect_image_mime(base64.b64decode(image_b64))
+        except Exception:
+            _img_mime = "image/jpeg"
+        content.append({"type": "input_image", "image_url": f"data:{_img_mime};base64,{image_b64}"})
     if extra_context:
         content.append({"type": "input_text", "text": extra_context})
     if not content:
@@ -3321,7 +3351,7 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
     extra = (
         f"{first_ctx} {task_ctx}\n"
         f"Недавний контекст переписки:\n{hist_ctx}\n"
-        f"Инструкция: анализируй последнее сообщение собеседника с учётом контекста (вопросы, фото, договорённости). "
+        f"Инструкция: анализируй последнее сообщение собеседника с учётом контекста (вопросы, фото, договорённости). "f"Если к запросу приложено изображение (включая стикер или мем), обязательно прочитай текст и смысл на картинке и отвечай по нему; не говори, что не видишь стикер или картинку, если изображение передано. "
         f"Если в сообщении есть блок [ЦИТАТА ИСХОДНОГО СООБЩЕНИЯ] и строка ТЕКСТ ОТВЕТА СОБЕСЕДНИКА:, "
         f"строго различай их: блок цитаты — это старое сообщение, на которое отвечают, а ТЕКСТ ОТВЕТА СОБЕСЕДНИКА — это реальный новый текст. "
         f"НИКОГДА не пиши собеседнику, что не видишь текст ответа под цитатой, и не проси повторно нажать «Ответить» — "
@@ -3912,9 +3942,11 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
     if important_notes:
         out = (clean + "\n\n" if clean else "") + "\n".join(important_notes)
         return (out, dynamic_buttons)
-    if had_action_tag:
-        return ("Хорошо", dynamic_buttons)
-    return (clean or "Хорошо", dynamic_buttons)
+    if clean:
+        return (clean, dynamic_buttons)
+    if had_action_tag and notes:
+        return ("\n".join(dict.fromkeys(notes)), dynamic_buttons)
+    return ("Задача обработана, но текстовый отчёт пуст — уточни, что проверить.", dynamic_buttons)
 
 
 # =============================================================================
@@ -4737,8 +4769,9 @@ def _process_whatsapp_payload(payload):
                 raw = _download_wa_media(url)
                 text = (openai_transcribe_audio(raw, "wa_voice.ogg") if raw else "") or "[голосовое сообщение]"
         elif mtype == "imageMessage":
-            caption = ((md.get("fileMessageData") or {}).get("caption") or "").strip()
-            url = (md.get("fileMessageData") or {}).get("downloadUrl") or ""
+            fmd_img = md.get("fileMessageData") or {}
+            caption = (fmd_img.get("caption") or "").strip()
+            url = (fmd_img.get("downloadUrl") or fmd_img.get("url") or (md.get("imageMessageData") or {}).get("downloadUrl") or "").strip()
             text = caption or "[фото]"
             if url:
                 raw = _download_wa_media(url)
@@ -4747,7 +4780,17 @@ def _process_whatsapp_payload(payload):
         elif mtype == "stickerMessage":
             sticker_data = md.get("stickerMessageData") or md.get("fileMessageData") or {}
             emoji = (sticker_data.get("emoji") or "").strip()
+            url = (
+                sticker_data.get("downloadUrl")
+                or sticker_data.get("url")
+                or (md.get("fileMessageData") or {}).get("downloadUrl")
+                or ""
+            )
             text = f"[стикер {emoji}]".strip() if emoji else "[стикер]"
+            if url:
+                raw = _download_wa_media(url)
+                if raw:
+                    image_b64 = base64.b64encode(raw).decode("ascii")
         elif mtype == "documentMessage":
             fmd = md.get("fileMessageData") or {}
             fname = (fmd.get("fileName") or "document").strip()
@@ -5136,6 +5179,11 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
 
 
 
