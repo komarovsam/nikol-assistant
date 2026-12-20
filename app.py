@@ -2890,8 +2890,12 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
     extra = (
         f"{first_ctx} {task_ctx}\n"
         f"Недавний контекст переписки:\n{hist_ctx}\n"
-        f"Инструкция: анализируй последнее сообщение собеседника с учётом контекста (вопросы, фото, договорённости), "
-        f"не отвечай шаблонным «Готово.» и не пиши служебных фраз владельцу.\n"
+        f"Инструкция: анализируй последнее сообщение собеседника с учётом контекста (вопросы, фото, договорённости). "
+        f"Если в сообщении есть блок [ЦИТАТА ИСХОДНОГО СООБЩЕНИЯ] и строка ТЕКСТ ОТВЕТА СОБЕСЕДНИКА:, "
+        f"строго различай их: блок цитаты — это старое сообщение, на которое отвечают, а ТЕКСТ ОТВЕТА СОБЕСЕДНИКА — это реальный новый текст. "
+        f"НИКОГДА не пиши собеседнику, что не видишь текст ответа под цитатой, и не проси повторно нажать «Ответить» — "
+        f"сразу отвечай по смыслу на новый текст с учётом цитаты. "
+        f"Не отвечай шаблонным «Готово.» и не пиши служебных фраз владельцу.\n"
         f"Приоритетные правила WA:\n{knowledge_context_smart(f'{chat_id} {sender_name} {incoming_text}', limit=80)}\n"
         f"Стиль WA: {get_setting('wa_style', '')}"
     )
@@ -4087,11 +4091,27 @@ def _wa_extract_reply_context(message_data):
     """Извлекает контекст ответа на конкретное сообщение из разных форматов Green-API."""
     md = message_data if isinstance(message_data, dict) else {}
     candidates = []
-    for key in ("extendedTextMessageData", "quotedMessage", "replyMessage", "contextInfo",
-                "textMessageData", "extendedTextMessage", "messageContextInfo"):
+    for key in ("quotedMessage", "replyMessage", "contextInfo", "messageContextInfo"):
         value = md.get(key)
         if isinstance(value, dict):
             candidates.append(value)
+            for nested_key in ("contextInfo", "quotedMessage", "replyMessage", "message"):
+                nested = value.get(nested_key)
+                if isinstance(nested, dict):
+                    candidates.append(nested)
+    # В extendedTextMessageData сам текст ответа лежит в .text, поэтому добавляем в кандидаты
+    # только его вложенные поля цитаты/контекста, чтобы не перепутать ответ с цитатой!
+    for key in ("extendedTextMessageData", "textMessageData", "extendedTextMessage"):
+        value = md.get(key)
+        if isinstance(value, dict):
+            if value.get("stanzaId") or value.get("quotedMessageId") or value.get("participant"):
+                candidates.append({
+                    "stanzaId": value.get("stanzaId"),
+                    "quotedMessageId": value.get("quotedMessageId"),
+                    "participant": value.get("participant") or value.get("participantChatId"),
+                    "quotedText": value.get("quotedText"),
+                    "quotedMessage": value.get("quotedMessage"),
+                })
             for nested_key in ("contextInfo", "quotedMessage", "replyMessage", "message"):
                 nested = value.get(nested_key)
                 if isinstance(nested, dict):
@@ -4107,13 +4127,15 @@ def _wa_extract_reply_context(message_data):
         ).strip()
         participant = participant or str(item.get("participant") or item.get("participantChatId") or "").strip()
         quoted_text = quoted_text or str(
-            item.get("textMessage") or item.get("text") or item.get("caption") or ""
+            item.get("quotedText") or item.get("textMessage") or item.get("conversation") or
+            item.get("body") or item.get("caption") or item.get("text") or ""
         ).strip()
         # Некоторые варианты передают содержимое цитаты отдельным объектом.
         q = item.get("quotedMessage")
         if isinstance(q, dict):
             quoted_text = quoted_text or str(
-                q.get("textMessage") or q.get("text") or
+                q.get("textMessage") or q.get("conversation") or q.get("body") or
+                q.get("caption") or q.get("text") or
                 ((q.get("extendedTextMessageData") or {}).get("text") if isinstance(q.get("extendedTextMessageData"), dict) else "") or
                 ((q.get("textMessageData") or {}).get("textMessage") if isinstance(q.get("textMessageData"), dict) else "") or ""
             ).strip()
@@ -4234,18 +4256,30 @@ def _process_whatsapp_payload(payload):
                 if saved_cards
                 else f"[{mtype}]"
             )
+        elif mtype == "reactionMessage":
+            rm = md.get("reactionMessage") or {}
+            emoji = (rm.get("text") or rm.get("emoji") or "").strip()
+            target_id = str((rm.get("key") or {}).get("id") or rm.get("stanzaId") or "").strip()
+            if target_id and not quoted_id:
+                quoted_id = target_id
+                quoted_text = _wa_find_quoted_message(cid, quoted_id)
+            text = f"[реакция {emoji}]".strip() if emoji else "[реакция]"
         else:
             text = f"[{mtype or 'сообщение'}]"
 
         if quoted_id or quoted_text:
+            body_part = (text or "").strip()
+            if not body_part:
+                body_part = "Собеседник ответил цитатой без дополнительного текста. Отреагируй по смыслу цитаты."
             quote_block = (
-                "[КОНТЕКСТ ОТВЕТА НА СООБЩЕНИЕ]\n"
+                "[ЦИТАТА ИСХОДНОГО СООБЩЕНИЯ]\n"
                 f"ID исходного сообщения: {quoted_id or 'не передан'}\n"
                 f"Автор цитаты: {quoted_participant or 'не определён'}\n"
                 f"Процитированный текст: {quoted_text or 'текст цитаты не передан Green-API'}\n"
-                "[КОНЕЦ КОНТЕКСТА ОТВЕТА]\n"
+                "[КОНЕЦ ЦИТАТЫ]\n"
+                "ТЕКСТ ОТВЕТА СОБЕСЕДНИКА:\n"
             )
-            text = quote_block + (text or "[ответ без текстового содержимого]")
+            text = quote_block + body_part
         label = contact_label(cid, display_name)
         logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
         log_message("whatsapp", cid, label, "in", logged_text, wa_message_id=msg_id)
@@ -4571,6 +4605,15 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
+
+
+
+
 
 
 
