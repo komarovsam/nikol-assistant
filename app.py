@@ -14,6 +14,10 @@ import sqlite3
 import tempfile
 import threading
 import time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -1088,19 +1092,36 @@ def resolve_contact_chat(target):
         remember_mentioned_contacts(unique)
         return unique[0][1], ""
     if len(unique) > 1:
-        exact = [m for m in unique if target.lower() in (m[0] or "").lower()]
+        t_low = target.lower().strip()
+        # Отсекаем ложные совпадения подстроки (например «сын» внутри «Ерсын» / «Жанылсын»).
+        word_pat = re.compile(rf"(?<!\w){re.escape(t_low)}(?!\w)", re.I)
+        row_map = {}
+        for row in rows:
+            cid_r = normalize_wa_chat_id(row["chat_id"] or row["phone"])
+            if cid_r and not cid_r.endswith("@g.us"):
+                row_map[cid_r] = (row["name"] or "", row["role_note"] or "")
+        wb_matches = [
+            m for m in unique
+            if word_pat.search(row_map.get(m[1], ("", ""))[0])
+            or word_pat.search(row_map.get(m[1], ("", ""))[1])
+        ]
+        if len(wb_matches) == 1:
+            remember_mentioned_contacts(wb_matches)
+            return wb_matches[0][1], ""
+        pool = wb_matches if wb_matches else unique
+        exact = [m for m in pool if t_low == (m[0] or "").strip().lower()]
         if len(exact) == 1:
             remember_mentioned_contacts(exact)
             return exact[0][1], ""
-        options = ", ".join(f"{name} ({cid})" for name, cid in unique[:5])
-        return "", f"Нашла несколько контактов по запросу «{target}»: {options}. Уточни точный номер."
+        options = ", ".join(dict.fromkeys(name for name, _ in pool[:5]))
+        return "", f"Нашла несколько контактов: {options}. Уточни имя."
     extra_hits = lookup_contact_anywhere(target)
     for row in extra_hits:
         cid = normalize_wa_chat_id(row.get("chat_id") or row.get("phone") or "")
         if cid and not cid.endswith("@g.us"):
             remember_mentioned_contacts([(row.get("name") or cid, cid)])
             return cid, ""
-    return "", "Не нашла этот контакт. Сначала сохрани его номер в Николь или укажи номер WhatsApp."
+    return "", "Не нашла этот контакт. Уточни имя."
 
 
 def upsert_contact(
@@ -1187,13 +1208,37 @@ def find_contact(chat_id):
         ).fetchone()
 
 
+def _clean_contact_display(name, fallback="Контакт"):
+    s = (name or "").strip()
+    if not s or "@" in s or re.fullmatch(r"\+?\d{7,15}", re.sub(r"[\s\-()]", "", s)):
+        fb = (fallback or "").strip()
+        if fb and "@" not in fb and not re.fullmatch(r"\+?\d{7,15}", re.sub(r"[\s\-()]", "", fb)):
+            return fb
+        return "Контакт"
+    return s
+
+
 def contact_label(chat_id, fallback="Контакт"):
     row = find_contact(chat_id)
     if row:
-        role = (row["role_note"] or "").strip()
-        role = re.sub(r"(?:\s*\(поручение WhatsApp\))+", " (поручение WhatsApp)", role).strip()
-        return row["name"] + (f" ({role})" if role and role not in row["name"] else "")
-    return fallback or chat_id
+        return _clean_contact_display(row["name"], fallback)
+    return _clean_contact_display(fallback, "Контакт")
+
+
+def contact_names_list(limit=80):
+    with db(_backup=False) as conn:
+        rows = conn.execute(
+            "SELECT name FROM contacts ORDER BY updated_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    names = []
+    seen = set()
+    for r in rows:
+        nm = _clean_contact_display(r["name"], "")
+        if nm and nm != "Контакт" and nm.lower() not in seen:
+            seen.add(nm.lower())
+            names.append(nm)
+    return "\n".join(f"- {n}" for n in names) or "Контактов пока нет."
 
 
 def contact_context():
@@ -1794,7 +1839,7 @@ def tg_send_text_with_status_buttons(chat_id, text, entity_type="task", entity_i
 
 def tg_send_draft_approval(chat_id, draft_id, contact_label_text, chat_target, draft_text):
     text = (
-        f"✉️ Черновик для WhatsApp ({contact_label_text}, {chat_target}):\n"
+        f"✉️ Черновик для {contact_label_text}:\n"
         f"«{draft_text}»\n\nПодтвердить отправку?"
     )
     tg_api(
@@ -1818,7 +1863,7 @@ def tg_send_draft_approval(chat_id, draft_id, contact_label_text, chat_target, d
 def tg_send_broadcast_approval(chat_id, broadcast_id, reason, items):
     lines = [f"📣 Рассылка ({reason}) — {len(items)} получателей:"]
     for it in items[:20]:
-        lines.append(f"• {it.get('name')} ({it.get('chat_id')}): «{it.get('message')}»")
+        lines.append(f"• {it.get('name')}: «{it.get('message')}»")
     lines.append("\nОтправить всем из списка?")
     tg_api(
         "sendMessage",
@@ -2729,7 +2774,7 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для генерации и отправки картинки/фото сразу в WhatsApp используй: [SEND_WA_IMAGE: {\"to\":\"имя, роль или номер\",\"prompt\":\"описание картинки или фото\",\"caption\":\"подпись (опционально)\"}]",
             "Тег [SEND_WA: {\"to\":\"имя или номер\",\"text\":\"текст\"}] используй только если владелец сам попросил черновик/проверку.",
             "Если в WhatsApp возникает вопрос, касающийся владельца лично, ассистент может пометить его маркером [WA_NEED_OWNER: суть вопроса], чтобы владелец получил уведомление по факту.",
-            "НИКОГДА не пиши в ответе в Telegram фразы вроде «Отправлено в WA», «Отправила ... сообщение» и не дублируй текст отправленного сообщения, если он уже ушёл через тег.",
+            "В Telegram на любые команды и поручения отвечай максимально коротко: просто «Принято», «Хорошо», «Выполнила» или «Готово». Не пиши статусы вроде «Режим WA включён», «Отправлено в WA», «Указание учтено» и не выводи номера телефонов или @c.us — если нужно назвать контакт, пиши только имя.",
             "Для массовой рассылки по расписанию (с предпросмотром): [BROADCAST_SCHEDULE: {\"weekday\":0..6,\"reason\":\"причина\",\"template\":\"идея\"}]",
             "Для добавления в расписание: [ADD_SCHEDULE: {\"student\":\"Имя\",\"weekday\":0..6,\"time\":\"10:00\",\"phone\":\"7700...\",\"fee\":5000}]",
             "Для отметки оплаты: [MARK_PAID: {\"student\":\"Имя\",\"amount\":5000,\"currency\":\"KZT\"}]",
@@ -2819,7 +2864,7 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
             payload["tools"] = [{"type": "web_search_preview"}]
         data, err = openai_request(payload)
         if not err:
-            txt = response_text(data) or "Готово."
+            txt = response_text(data) or ("" if platform == "whatsapp" else "Готово.")
             if platform == "whatsapp":
                 txt = _sanitize_wa_reply_leakage(txt)
             return (txt, "")
@@ -2900,11 +2945,11 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
         f"Стиль WA: {get_setting('wa_style', '')}"
     )
     reply, err = ask_ai("whatsapp", chat_id, incoming_text, image_b64=image_b64, allow_web=True, extra_context=extra, contact_name=sender_name)
-    if not err and _is_wa_garbage_reply(reply):
+    if not err and (not (reply or "").strip() or _is_wa_garbage_reply(reply)):
         retry_prompt = (
-            f"Собеседник написал: «{incoming_text}». "
-            f"Дай живой, уместный ответ в контексте переписки (если это фото — опиши и отреагируй по-человечески; "
-            f"если это приветствие после вопроса/задачи — напомни о сути и спроси как дела)."
+            f"Собеседник написал сообщение (возможно, ответом с цитатой):\n{incoming_text}\n\n"
+            f"Дай короткий, живой, естественный ответ собеседнику по смыслу именно его нового текста с учётом цитаты и истории переписки. "
+            f"Запрещено отвечать словом «Готово.»."
         )
         reply2, err2 = ask_ai("whatsapp", chat_id, retry_prompt, image_b64=image_b64, allow_web=False, extra_context=extra, contact_name=sender_name)
         if not err2 and reply2 and not _is_wa_garbage_reply(reply2):
@@ -3253,13 +3298,13 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 if get_setting("wa_auto_send_from_tg", "1") == "1":
                     ok, res = wa_send_humanlike(cid, msg, delay_override=0.0)
                     if ok:
-                        notes.append(f"✅ Отправлено в WA ({label}).")
+                        notes.append("Выполнила.")
                     else:
-                        notes.append(f"⚠️ Ошибка отправки в WA ({label}): {res}")
+                        notes.append(f"Не удалось отправить ({label}): {res}")
                 else:
                     draft_id = create_pending_wa_draft(tg_chat_id, raw_target, cid, label, msg)
                     tg_send_draft_approval(tg_chat_id, draft_id, label, cid, msg)
-                    notes.append(f"Черновик для {label} ({cid}) готов — подтверди отправку.")
+                    notes.append(f"Черновик для {label} готов.")
         elif tag == "SEND_WA_NOW":
             obj = parse_json_tag(payload) or {}
             raw_target = obj.get("to") or obj.get("target") or obj.get("phone") or ""
@@ -3273,9 +3318,9 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 msg = _compose_wa_outgoing_message(cid, label, raw_msg, rules=rules, is_direct_send=True) or raw_msg
                 ok, res = wa_send_humanlike(cid, msg, delay_override=0.0)
                 if ok:
-                    notes.append(f"✅ Отправлено в WA ({label}).")
+                    notes.append("Выполнила.")
                 else:
-                    notes.append(f"⚠️ Ошибка отправки в WA ({label}): {res}")
+                    notes.append(f"Не удалось отправить ({label}): {res}")
         elif tag == "SEND_WA_IMAGE":
             obj = parse_json_tag(payload) or {}
             raw_target = obj.get("to") or obj.get("target") or obj.get("phone") or ""
@@ -3295,7 +3340,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                     ok, res = wa_send_file(cid, img, "photo.png", caption=caption[:900])
                     if ok:
                         log_message("whatsapp", cid, "Николь", "out", f"[фото] {caption or prompt}"[:4000])
-                        notes.append(f"🖼️ Фото отправлено в WA ({label}).")
+                        notes.append("Готово.")
                     else:
                         notes.append(f"⚠️ Ошибка отправки фото в WA ({label}): {res}")
         elif tag == "WA_DELEGATE":
@@ -3305,7 +3350,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             label, changed = set_wa_chat_delegated_full(target, enabled=enable, contact_name=target)
             if label:
                 if changed:
-                    notes.append(f"{'✅ Режим WA включён' if enable else '🛑 Глобальный СТОП WA выполнен'}: {label}.")
+                    notes.append("Принято." if enable else "Остановила.")
             else:
                 notes.append(f"Не удалось определить чат WA для «{target}».")
         elif tag == "WA_TASK":
@@ -3328,9 +3373,9 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 opening = _compose_wa_outgoing_message(cid, label, seed_intent, rules=rules, is_direct_send=False)
                 if opening:
                     ok, res = wa_send_humanlike(cid, opening, delay_override=0.0)
-                    notes.append(f"Поручение #{task_id} запущено ({label}): отправлено." if ok else f"Поручение #{task_id}: ошибка {res}")
+                    notes.append("Выполнила." if ok else f"Ошибка: {res}")
                 else:
-                    notes.append(f"Поручение #{task_id} принято для {label}.")
+                    notes.append("Принято.")
         elif tag == "WA_GUIDE":
             obj = parse_json_tag(payload) or {}
             target = obj.get("target") or obj.get("to") or obj.get("phone") or ""
@@ -3350,9 +3395,9 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 reply = _sanitize_wa_reply_leakage(reply)
                 if reply:
                     ok, res = wa_send_humanlike(cid, reply, delay_override=0.0)
-                    notes.append(f"Указание учтено, отправлено {label}." if ok else f"Ошибка отправки: {res}")
+                    notes.append("Принято." if ok else f"Ошибка отправки: {res}")
                 else:
-                    notes.append(f"Указание для {label} сохранено.")
+                    notes.append("Принято.")
             else:
                 notes.append(f"Не нашла активное поручение для {target}.")
         elif tag == "WA_STOP":
@@ -3360,7 +3405,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             target = obj.get("target") or obj.get("to") or obj.get("phone") or ""
             if is_all_chats_target(target):
                 set_wa_chat_delegated_full("all", enabled=False)
-                notes.append("🛑 Глобальный СТОП WA выполнен: автоответы и активные поручения остановлены.")
+                notes.append("Остановила.")
             else:
                 cid, err = resolve_contact_chat(target)
                 if err:
@@ -3368,7 +3413,7 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 else:
                     stopped = cancel_wa_task(cid)
                     set_wa_chat_delegated(cid, False)
-                    notes.append(f"Поручение с {contact_label(cid, target)} остановлено ({stopped}).")
+                    notes.append("Остановила.")
         elif tag == "DELETE_WA_MSG":
             obj = parse_json_tag(payload) or {}
             target = str(obj.get("target") or obj.get("to") or "").strip()
@@ -3453,9 +3498,13 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             if isinstance(obj, list):
                 dynamic_buttons.extend(obj[:8])
 
+    _short_acks = {"принято.", "принято", "выполнила.", "выполнила", "выполнил.", "выполнил", "хорошо.", "хорошо", "готово.", "готово", "ок.", "ок", "остановила.", "остановила", "остановил.", "остановил"}
     clean = cleaned_raw.strip()
     if notes:
-        clean = (clean + "\n\n" if clean else "") + "\n".join(notes)
+        if clean and clean.lower().rstrip("!.") in {x.rstrip(".") for x in _short_acks} and all(n.strip().lower() in _short_acks for n in notes):
+            return (clean, dynamic_buttons)
+        dedup_notes = list(dict.fromkeys(n for n in notes if n and n.strip()))
+        clean = (clean + "\n\n" if clean else "") + "\n".join(dedup_notes)
     return (clean or "Готово.", dynamic_buttons)
 
 
@@ -3529,14 +3578,14 @@ def handle_command(chat_id, text):
         return True
     if cmd in ("💬 Последние WA", "/wa"):
         chats = wa_fetch_recent_chats(12, include_groups=True)
-        lines = [f"• {'[ГР] ' if cid.endswith('@g.us') else ''}{name} ({cid}): {txt}" for cid, name, txt in chats]
+        lines = [f"• {'[ГР] ' if cid.endswith('@g.us') else ''}{contact_label(cid, name)}: {txt}" for cid, name, txt in chats]
         tg_send_text(chat_id, "💬 Последние сообщения WA:\n" + ("\n".join(lines) or "Нет данных."))
         return True
     if low == "/digest":
         tg_send_text(chat_id, _build_chats_digest(hours=24, include_groups=True))
         return True
     if cmd in ("📒 Контакты", "/contacts"):
-        tg_send_text(chat_id, "📒 Контакты:\n" + contact_context())
+        tg_send_text(chat_id, "📒 Контакты:\n" + contact_names_list())
         return True
     if cmd in ("🤝 Поручения", "/tasks"):
         with db(_backup=False) as conn:
@@ -3545,7 +3594,7 @@ def handle_command(chat_id, text):
             tg_send_text(chat_id, "🤝 Поручений пока нет.")
         else:
             for r in rows[:8]:
-                tg_send_text_with_status_buttons(chat_id, f"#{r['id']} [{r['status']}] {r['contact_name'] or r['chat_id']}: {r['goal']}", "task", r["id"])
+                tg_send_text_with_status_buttons(chat_id, f"#{r['id']} [{r['status']}] {contact_label(r['chat_id'], r['contact_name'])}: {r['goal']}", "task", r["id"])
         return True
     if cmd in ("🧠 Память", "/memory"):
         rows = get_all_knowledge(40)
@@ -3620,7 +3669,7 @@ def _handle_owner_delegation_intent(chat_id, text):
     if changed:
         tg_send_text(
             chat_id,
-            f"{'✅ Автономный режим WA включён' if enable else '🛑 Глобальный СТОП WA выполнен'}: {label}",
+            "Принято." if enable else "Остановила.",
             keyboard=True,
         )
     return True
@@ -3721,8 +3770,8 @@ def _try_wa_fallback_dispatch(chat_id, owner_text, ai_reply):
         create_wa_task(cid, label, raw, rules=f"Стиль: {c_style.get('tone') or get_setting('wa_style', '')}")
     ok, res = wa_send_humanlike(cid, msg_text, delay_override=0.0)
     if ok:
-        return True, f"✅ Отправлено в WA ({label})" + (" — поручение активно." if is_question else ".")
-    return True, f"⚠️ Не удалось отправить в WA ({label}): {res}"
+        return True, "Выполнила."
+    return True, f"Не удалось отправить ({label}): {res}"
 
 
 def _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64="", voice_input=False):
@@ -3884,7 +3933,7 @@ def process_telegram_update(update):
                 ok, res = wa_send_humanlike(draft["chat_id"], draft["draft_text"], delay_override=0.0)
                 set_pending_wa_draft_status(draft["id"], "sent" if ok else "failed")
                 tg_answer_callback(cq_id, "Отправлено" if ok else "Ошибка")
-                tg_send_text(chat_id, f"{'✅ Отправлено в WA' if ok else '⚠️ Ошибка: ' + res}", keyboard=True)
+                tg_send_text(chat_id, "Выполнила." if ok else f"Ошибка: {res}", keyboard=True)
                 return
             if data.startswith(("bcast_send:", "bcast_cancel:")):
                 action, raw_id = data.split(":", 1)
@@ -4120,25 +4169,50 @@ def _wa_extract_reply_context(message_data):
     message_id = ""
     participant = ""
     quoted_text = ""
+    def _extract_quoted_obj_text(q_obj):
+        if not isinstance(q_obj, dict):
+            return ""
+        ext_d = q_obj.get("extendedTextMessageData")
+        txt_d = q_obj.get("textMessageData")
+        ext_m = q_obj.get("extendedTextMessage")
+        file_d = q_obj.get("fileMessageData")
+        raw = (
+            q_obj.get("quotedText")
+            or q_obj.get("textMessage")
+            or q_obj.get("conversation")
+            or q_obj.get("body")
+            or q_obj.get("caption")
+            or q_obj.get("text")
+            or (ext_d.get("text") if isinstance(ext_d, dict) else "")
+            or (txt_d.get("textMessage") if isinstance(txt_d, dict) else "")
+            or (ext_m.get("text") if isinstance(ext_m, dict) else "")
+            or (file_d.get("caption") if isinstance(file_d, dict) else "")
+            or ""
+        )
+        if raw and str(raw).strip():
+            return str(raw).strip()
+        qtype = str(q_obj.get("typeMessage") or "").strip()
+        media_labels = {
+            "imageMessage": "[фото]",
+            "videoMessage": "[видео]",
+            "audioMessage": "[голосовое сообщение]",
+            "voiceMessage": "[голосовое сообщение]",
+            "documentMessage": "[документ]",
+            "stickerMessage": "[стикер]",
+            "contactMessage": "[контакт]",
+        }
+        return media_labels.get(qtype, "")
+
     for item in candidates:
         message_id = message_id or str(
             item.get("stanzaId") or item.get("quotedMessageId") or
             item.get("idMessage") or item.get("messageId") or ""
         ).strip()
         participant = participant or str(item.get("participant") or item.get("participantChatId") or "").strip()
-        quoted_text = quoted_text or str(
-            item.get("quotedText") or item.get("textMessage") or item.get("conversation") or
-            item.get("body") or item.get("caption") or item.get("text") or ""
-        ).strip()
-        # Некоторые варианты передают содержимое цитаты отдельным объектом.
+        quoted_text = quoted_text or _extract_quoted_obj_text(item)
         q = item.get("quotedMessage")
         if isinstance(q, dict):
-            quoted_text = quoted_text or str(
-                q.get("textMessage") or q.get("conversation") or q.get("body") or
-                q.get("caption") or q.get("text") or
-                ((q.get("extendedTextMessageData") or {}).get("text") if isinstance(q.get("extendedTextMessageData"), dict) else "") or
-                ((q.get("textMessageData") or {}).get("textMessage") if isinstance(q.get("textMessageData"), dict) else "") or ""
-            ).strip()
+            quoted_text = quoted_text or _extract_quoted_obj_text(q)
 
     return message_id[:256], participant[:256], quoted_text[:3000]
 
@@ -4216,8 +4290,20 @@ def _process_whatsapp_payload(payload):
         image_b64 = ""
         if mtype == "textMessage":
             text = ((md.get("textMessageData") or {}).get("textMessage") or "").strip()
-        elif mtype == "extendedTextMessage":
-            text = ((md.get("extendedTextMessageData") or {}).get("text") or "").strip()
+        elif mtype in ("extendedTextMessage", "quotedMessage"):
+            ext = md.get("extendedTextMessageData") or {}
+            txt_d = md.get("textMessageData") or {}
+            ext_alt = md.get("extendedTextMessage") or {}
+            fmd = md.get("fileMessageData") or {}
+            text = (
+                ext.get("text")
+                or txt_d.get("textMessage")
+                or ext_alt.get("text")
+                or md.get("textMessage")
+                or md.get("text")
+                or fmd.get("caption")
+                or ""
+            ).strip()
         elif mtype == "editedMessage":
             edited = md.get("editedMessageData") or {}
             text = (edited.get("textMessage") or (edited.get("extendedTextMessageData") or {}).get("text") or "").strip()
@@ -4267,15 +4353,14 @@ def _process_whatsapp_payload(payload):
         else:
             text = f"[{mtype or 'сообщение'}]"
 
+        raw_reply_body = (text or "").strip()
         if quoted_id or quoted_text:
-            body_part = (text or "").strip()
-            if not body_part:
-                body_part = "Собеседник ответил цитатой без дополнительного текста. Отреагируй по смыслу цитаты."
+            body_part = raw_reply_body or "Собеседник ответил цитатой без дополнительного текста. Отреагируй по смыслу цитаты."
+            participant_name = contact_label(quoted_participant, "Вы") if quoted_participant else "Собеседник"
             quote_block = (
                 "[ЦИТАТА ИСХОДНОГО СООБЩЕНИЯ]\n"
-                f"ID исходного сообщения: {quoted_id or 'не передан'}\n"
-                f"Автор цитаты: {quoted_participant or 'не определён'}\n"
-                f"Процитированный текст: {quoted_text or 'текст цитаты не передан Green-API'}\n"
+                f"Автор цитаты: {participant_name}\n"
+                f"Процитированный текст: {quoted_text or 'текст цитаты не передан'}\n"
                 "[КОНЕЦ ЦИТАТЫ]\n"
                 "ТЕКСТ ОТВЕТА СОБЕСЕДНИКА:\n"
             )
@@ -4283,8 +4368,8 @@ def _process_whatsapp_payload(payload):
         label = contact_label(cid, display_name)
         logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
         log_message("whatsapp", cid, label, "in", logged_text, wa_message_id=msg_id)
-        if text and re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
-            save_contact_from_text(text, platform="whatsapp", chat_id=cid, sender_name=label)
+        if raw_reply_body and re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", raw_reply_body, re.I):
+            save_contact_from_text(raw_reply_body, platform="whatsapp", chat_id=cid, sender_name=label)
 
         if is_group:
             return
@@ -4574,21 +4659,41 @@ def run_polling():
                 threading.Thread(target=process_telegram_update, args=(upd,), daemon=True).start()
 
 
+@contextmanager
+def _bootstrap_file_lock():
+    """Межпроцессный замок на отдельном файле, чтобы не создавать и не открывать DB_PATH до миграции/восстановления."""
+    lock_path = os.path.abspath(DB_PATH) + ".bootstrap.lock"
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    if fcntl is None:
+        with _db_init_lock:
+            yield
+        return
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _bootstrap_runtime():
     if os.getenv("SKIP_DB_BOOTSTRAP", "0") == "1":
         return
-    if acquire_lease("db_bootstrap", ttl_seconds=30):
-        try:
-            migrate_legacy_database_if_needed()
-            restore_latest_backup_if_needed()
-            init_db()
-            maybe_backup_database(force=True)
-            print(f"[Николь] Основная база данных: {os.path.abspath(DB_PATH)}")
-            print(f"[Николь] Каталог резервных копий: {os.path.abspath(DB_BACKUP_DIR)}")
-        finally:
-            release_lease("db_bootstrap")
-    else:
+    with _bootstrap_file_lock():
+        migrated = migrate_legacy_database_if_needed()
+        restored = restore_latest_backup_if_needed()
         init_db()
+        if migrated or restored or acquire_lease("db_bootstrap_backup", ttl_seconds=30):
+            try:
+                maybe_backup_database(force=True)
+            finally:
+                if not (migrated or restored):
+                    release_lease("db_bootstrap_backup")
+        print(f"[Николь] Основная база данных: {os.path.abspath(DB_PATH)}")
+        print(f"[Николь] Каталог резервных копий: {os.path.abspath(DB_BACKUP_DIR)}")
     atexit.register(lambda: maybe_backup_database(force=True))
     atexit.register(_shutdown_executor)
     _start_background_loops()
@@ -4605,6 +4710,14 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
+
+
+
 
 
 
