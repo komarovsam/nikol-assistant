@@ -37,7 +37,11 @@ TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
 TELEGRAM_ALLOWED_USER_ID = (os.getenv("TELEGRAM_ALLOWED_USER_ID") or "").strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4.1").strip()
+OPENAI_LIGHT_MODEL = (os.getenv("OPENAI_LIGHT_MODEL") or "gpt-4o-mini").strip()
 OPENAI_WA_MODEL = (os.getenv("OPENAI_WA_MODEL") or OPENAI_MODEL).strip()
+OPENAI_SMART_ROUTING = (os.getenv("OPENAI_SMART_ROUTING") or "1").strip() == "1"
+OPENAI_ENABLE_WEB_SEARCH = (os.getenv("OPENAI_ENABLE_WEB_SEARCH") or "1").strip() == "1"
+OPENAI_WA_WEB_SEARCH = (os.getenv("OPENAI_WA_WEB_SEARCH") or "0").strip() == "1"
 OPENAI_FALLBACK_MODELS = ("gpt-4.1", "gpt-4o", "gpt-4o-mini")
 OPENAI_IMAGE_MODEL = (os.getenv("OPENAI_IMAGE_MODEL") or "gpt-image-1").strip()
 OPENAI_TTS_MODEL = (os.getenv("OPENAI_TTS_MODEL") or "gpt-4o-mini-tts").strip()
@@ -92,6 +96,16 @@ OPENAI_TRANSCRIPTION_MODEL = (os.getenv("OPENAI_TRANSCRIPTION_MODEL") or "gpt-tr
 OWNER_TZ_OFFSET_HOURS = int(os.getenv("OWNER_TZ_OFFSET_HOURS", "5"))
 OWNER_TZ = timezone(timedelta(hours=OWNER_TZ_OFFSET_HOURS))
 
+# Пауза автоответа в чате WhatsApp после ручного сообщения владельца (сек). 0 = выключено.
+WA_OWNER_TAKEOVER_PAUSE_SECONDS = max(0, int(os.getenv("WA_OWNER_TAKEOVER_PAUSE_SECONDS", "1800")))
+# Ожидание остальных фото из альбома WhatsApp (сек), чтобы собрать все лица в один запрос.
+WA_ALBUM_COLLECT_SECONDS = max(0.0, float(os.getenv("WA_ALBUM_COLLECT_SECONDS", "2.8")))
+# Срок хранения референсных фото в чате для редактирования/замены лиц (сек).
+IMAGE_REF_TTL_SECONDS = max(60, int(os.getenv("IMAGE_REF_TTL_SECONDS", "1800")))
+MAX_RECENT_IMAGES_PER_CHAT = max(1, min(int(os.getenv("MAX_RECENT_IMAGES_PER_CHAT", "6")), 10))
+_wa_album_lock = threading.Lock()
+_wa_album_seq = {}
+
 # Жесткие таймауты (connect, read) и пул потоков
 REQUEST_TIMEOUT = (8, 45)
 WA_EXECUTOR = None
@@ -131,6 +145,7 @@ _ALLOWED_TABLES = {
     "pending_broadcasts",
     "leases",
     "wa_outbox_log",
+    "recent_images",
 }
 
 
@@ -509,6 +524,16 @@ def _apply_schema_and_defaults(conn):
         created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_wa_outbox_log_seq ON wa_outbox_log(id DESC);
+    CREATE TABLE IF NOT EXISTS recent_images (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        image_bytes BLOB NOT NULL,
+        mime TEXT NOT NULL DEFAULT 'image/jpeg',
+        caption TEXT DEFAULT '',
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_recent_images_chat ON recent_images(platform, chat_id, created_at);
     """)
     _ensure_column(conn, "contacts", "timezone", "TEXT DEFAULT 'UTC+5'")
     _ensure_column(conn, "contacts", "format_pref", "TEXT DEFAULT ''")
@@ -1068,14 +1093,258 @@ def set_wa_chat_delegated(chat_id, enabled=True):
     return True
 
 
+
+
+# =============================================================================
+# RECENT IMAGES BUFFER (ALBUMS / FACE-PRESERVING EDITS)
+# =============================================================================
+def _normalize_media_chat_id(platform, chat_id):
+    return normalize_wa_chat_id(chat_id) if platform == "whatsapp" else str(chat_id or "").strip()
+
+
+def save_recent_image(platform, chat_id, raw_bytes, caption="", mime=""):
+    if not raw_bytes or len(raw_bytes) > MAX_FILE_BYTES:
+        return False
+    cid = _normalize_media_chat_id(platform, chat_id)
+    if not cid:
+        return False
+    img_mime = mime or _detect_image_mime(raw_bytes)
+    now_ts = time.time()
+    cutoff = now_ts - IMAGE_REF_TTL_SECONDS
+    try:
+        with db(_backup=False) as conn:
+            conn.execute("DELETE FROM recent_images WHERE created_at < ?", (cutoff,))
+            conn.execute(
+                "INSERT INTO recent_images(platform, chat_id, image_bytes, mime, caption, created_at) VALUES(?,?,?,?,?,?)",
+                (str(platform), cid, sqlite3.Binary(raw_bytes), img_mime, (caption or "")[:1000], now_ts),
+            )
+            rows = conn.execute(
+                "SELECT id FROM recent_images WHERE platform=? AND chat_id=? ORDER BY created_at DESC, id DESC",
+                (str(platform), cid),
+            ).fetchall()
+            if len(rows) > MAX_RECENT_IMAGES_PER_CHAT:
+                old_ids = [(r["id"],) for r in rows[MAX_RECENT_IMAGES_PER_CHAT:]]
+                conn.executemany("DELETE FROM recent_images WHERE id=?", old_ids)
+        return True
+    except Exception as exc:
+        print("[Recent image save]", repr(exc))
+        return False
+
+
+def get_recent_images(platform, chat_id, limit=4, max_age_seconds=None):
+    cid = _normalize_media_chat_id(platform, chat_id)
+    if not cid:
+        return []
+    ttl = IMAGE_REF_TTL_SECONDS if max_age_seconds is None else max(30, int(max_age_seconds))
+    cutoff = time.time() - ttl
+    try:
+        with db(_backup=False) as conn:
+            if platform == "whatsapp":
+                aliases = resolve_wa_chat_aliases(cid) or [cid]
+                ph = ",".join("?" for _ in aliases)
+                rows = conn.execute(
+                    f"""
+                    SELECT id, image_bytes, mime, caption, created_at
+                    FROM recent_images
+                    WHERE platform='whatsapp' AND chat_id IN ({ph}) AND created_at >= ?
+                    ORDER BY created_at DESC, id DESC LIMIT ?
+                    """,
+                    (*aliases, cutoff, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, image_bytes, mime, caption, created_at
+                    FROM recent_images
+                    WHERE platform=? AND chat_id=? AND created_at >= ?
+                    ORDER BY created_at DESC, id DESC LIMIT ?
+                    """,
+                    (str(platform), cid, cutoff, int(limit)),
+                ).fetchall()
+        out = []
+        for r in reversed(rows):
+            raw = bytes(r["image_bytes"]) if r["image_bytes"] is not None else b""
+            if raw:
+                out.append({
+                    "id": r["id"],
+                    "bytes": raw,
+                    "mime": r["mime"] or _detect_image_mime(raw),
+                    "caption": r["caption"] or "",
+                    "created_at": r["created_at"],
+                })
+        return out
+    except Exception as exc:
+        print("[Recent image read]", repr(exc))
+        return []
+
+
+def _wait_for_wa_album_collect(chat_id, wait_seconds=None):
+    """Короткий буфер для альбомов WhatsApp: если подряд пришло несколько фото, отвечает только последнее."""
+    delay = WA_ALBUM_COLLECT_SECONDS if wait_seconds is None else float(wait_seconds)
+    if delay <= 0:
+        return True
+    cid = normalize_wa_chat_id(chat_id) or str(chat_id or "")
+    with _wa_album_lock:
+        seq = _wa_album_seq.get(cid, 0) + 1
+        _wa_album_seq[cid] = seq
+    time.sleep(delay)
+    with _wa_album_lock:
+        return _wa_album_seq.get(cid, 0) == seq
+
+
+_IMAGE_EDIT_INTENT_RE = re.compile(
+    r"(?:из\s+(?:этих|двух|обеих|обоих|наших|моих|тех|присланных)\s+фото|"
+    r"из\s+фото\s+одн|объедини|совмести|соедини|вместе\s+на\s+одн|"
+    r"сделай\s+из\s+них|поменяй\s+лиц|замени\s+лиц|оставь\s+лиц|"
+    r"наши\s+лиц|с\s+нашими\s+лиц|реальн\w*\s+лиц|моё\s+лицо|мое\s+лицо|"
+    r"его\s+лицо|её\s+лицо|ее\s+лицо|переодень|помести\s+(?:нас|их|его|её|ее)|"
+    r"на\s+этом\s+фото|на\s+этих\s+фото|как\s+будто\s+мы|рядом\s+с|в\s+пижам)",
+    re.I,
+)
+
+
+def is_image_edit_request(text):
+    return bool(_IMAGE_EDIT_INTENT_RE.search((text or "").strip()))
+
+
+# =============================================================================
+# ECONOMY: SMART WEB SEARCH & MODEL ROUTING
+# =============================================================================
+_WEB_SEARCH_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
+_WEB_SEARCH_TRIGGER_RE = re.compile(
+    r"(?:\b(?:найди|погугли|поищи|загугли|в\s+интернете|в\s+сети|ссылк\w*|сайт\w*|источник\w*|"
+    r"погод\w*|курс\w*|доллар\w*|евро|тенге|рубл\w*|крипт\w*|биткоин\w*|акци\w*|"
+    r"новост\w*|последн\w*\s+событ|свеж\w*\s+новост|сегодняшн\w*|"
+    r"актуальн\w*|сколько\s+стоит|цен[аыуе]\b|прайс\w*|тариф\w*|"
+    r"билет\w*|рейс\w*|авиа\w*|поезд\w*|расписан\w*\s+(?:поезд|автобус|рейс|кино|матч)|"
+    r"часы\s+работы|график\s+работы|где\s+купить|отзыв\w*|рейтинг\w*|"
+    r"матч\w*|чемпионат\w*|счёт\s+матча|счет\s+матча|вышел\s+ли|когда\s+выйдет|"
+    r"202[5-9]|203\d)\b)",
+    re.I,
+)
+
+
+def needs_web_search(text, platform="telegram"):
+    """Включает платный web_search_preview только когда действительно нужен интернет."""
+    if not OPENAI_ENABLE_WEB_SEARCH:
+        return False
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if platform == "whatsapp" and not OPENAI_WA_WEB_SEARCH:
+        # В WhatsApp веб-поиск только по явной просьбе найти в интернете/погуглить или при ссылке.
+        return bool(_WEB_SEARCH_URL_RE.search(raw) or re.search(r"\b(?:найди|погугли|поищи|загугли|в\s+интернете)\b", raw, re.I))
+    return bool(_WEB_SEARCH_URL_RE.search(raw) or _WEB_SEARCH_TRIGGER_RE.search(raw))
+
+
+_HEAVY_TASK_RE = re.compile(
+    r"(?:\b(?:код\w*|python|flask|sqlite|sql|json|html|css|script|скрипт\w*|ошибк\w*|баг\w*|"
+    r"проанализир\w*|анализ\w*|отчёт\w*|отчет\w*|сводк\w*|доклад\w*|сравн\w*|"
+    r"расчёт\w*|расчет\w*|посчитай|вычисли|бюджет\w*|договор\w*|контракт\w*|юридич\w*|"
+    r"резюме|стратег\w*|таблиц\w*|презентац\w*|документ\w*|файл\w*|стать\w*|перевед\w*|"
+    r"поручен\w*|рассыл\w*|расписан\w*|клавиатур\w*|кнопк\w*|стиль\w*|правил\w*|"
+    r"запомни|забудь|удали\w*|отмен\w*|напомн\w*|оплат\w*|контакт\w*|"
+    r"напиши\s+|спроси\s+|передай\s+|уточни\s+|отправь\s+|скинь\s+|черкни\s+|"
+    r"сделай\s+фото|нарисуй|сгенерируй|объедини|поменяй\s+лиц|замени\s+лиц)\b)",
+    re.I,
+)
+
+
+def needs_heavy_model(platform, text, image_b64="", has_web=False, extra_context=""):
+    """Выбирает тяжёлую модель (gpt-4.1) только для сложных запросов, иначе — лёгкую (gpt-4o-mini)."""
+    if not OPENAI_SMART_ROUTING:
+        return True
+    if has_web or image_b64:
+        return True
+    raw = (text or "").strip()
+    if len(raw) >= 320 or raw.count("\n") >= 5:
+        return True
+    if raw.startswith(("Файл ", "Документ ")):
+        return True
+    if _HEAVY_TASK_RE.search(raw) or is_image_edit_request(raw):
+        return True
+    if platform == "whatsapp" and extra_context and "Активное поручение #" in extra_context:
+        return True
+    return False
+
+
+# =============================================================================
+# OWNER MANUAL ACTIVITY / TAKEOVER IN WHATSAPP
+# =============================================================================
+def mark_owner_active_in_wa_chat(chat_id, pause_seconds=None):
+    """Ставит паузу на автоответ Николь в этом чате, пока владелец пишет сам."""
+    ttl = WA_OWNER_TAKEOVER_PAUSE_SECONDS if pause_seconds is None else max(0, int(pause_seconds))
+    if ttl <= 0:
+        return False
+    cid = normalize_wa_chat_id(chat_id) or canonical_wa_chat_id(chat_id)
+    if not cid or cid.endswith("@g.us"):
+        return False
+    set_setting(f"wa_owner_active_until:{cid}", str(time.time() + ttl))
+    return True
+
+
+def clear_owner_active_in_wa_chat(chat_id):
+    cid = normalize_wa_chat_id(chat_id) or canonical_wa_chat_id(chat_id)
+    if not cid:
+        return
+    for alias in set([cid] + resolve_wa_chat_aliases(cid)):
+        set_setting(f"wa_owner_active_until:{alias}", "0")
+
+
+def is_owner_active_in_wa_chat(chat_id):
+    """Проверяет, пишет ли сейчас владелец в этом чате (пауза автоответа)."""
+    if WA_OWNER_TAKEOVER_PAUSE_SECONDS <= 0:
+        return False, 0
+    cid = normalize_wa_chat_id(chat_id) or canonical_wa_chat_id(chat_id)
+    if not cid or cid.endswith("@g.us"):
+        return False, 0
+    now_ts = time.time()
+    max_until = 0.0
+    for alias in set([cid] + resolve_wa_chat_aliases(cid)):
+        try:
+            until = float(get_setting(f"wa_owner_active_until:{alias}", "0") or "0")
+            if until > max_until:
+                max_until = until
+        except Exception:
+            pass
+    if max_until > now_ts:
+        return True, int(max_until - now_ts)
+    return False, 0
+
+
+def _is_bot_wa_message_id(msg_id):
+    mid = str(msg_id or "").strip()
+    if not mid:
+        return False
+    try:
+        with db(_backup=False) as conn:
+            r1 = conn.execute("SELECT 1 FROM wa_outbox_log WHERE wa_message_id=? LIMIT 1", (mid,)).fetchone()
+            if r1:
+                return True
+            r2 = conn.execute(
+                "SELECT 1 FROM messages WHERE platform='whatsapp' AND direction='out' AND sender_name='Николь' AND wa_message_id=? LIMIT 1",
+                (mid,),
+            ).fetchone()
+            return r2 is not None
+    except Exception:
+        return False
+
+
 def _execute_wa_media_item(wa_chat_id, kind, payload):
-    if kind == "GEN_IMAGE":
-        img, err = openai_generate_image(payload)
+    if kind in ("GEN_IMAGE", "GEN_IMAGE_EDIT"):
+        refs = get_recent_images("whatsapp", wa_chat_id, limit=4)
+        use_edit = (kind == "GEN_IMAGE_EDIT") or (bool(refs) and is_image_edit_request(payload))
+        if use_edit:
+            if not refs:
+                return False, "нет прикреплённых референсных фото для замены/объединения лиц"
+            img, err = openai_edit_image(payload, refs)
+        else:
+            img, err = openai_generate_image(payload)
         if not img:
-            return False, f"не удалось сгенерировать фото: {err}"
-        ok, res = wa_send_file(wa_chat_id, img, "photo.png", caption=payload[:300])
+            return False, f"не удалось {'отредактировать' if use_edit else 'сгенерировать'} фото: {err}"
+        ok, res = wa_send_file(wa_chat_id, img, "photo.png", caption="")
         if ok:
-            log_message("whatsapp", wa_chat_id, "Николь", "out", f"[фото] {payload[:300]}")
+            log_message("whatsapp", wa_chat_id, "Николь", "out", f"[фото{' с заменой/сохранением лиц' if use_edit else ''}] {payload[:300]}")
             return True, "ok"
         return False, f"не удалось отправить фото: {res}"
     if kind == "GEN_DOC" and "::" in (payload or ""):
@@ -2858,6 +3127,7 @@ def response_text(data):
 def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use_web=False):
     instructions = ""
     input_items = []
+    user_blob_parts = []
     for m in messages:
         role = m.get("role", "user")
         content = m.get("content", "")
@@ -2865,8 +3135,12 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
             instructions = (instructions + "\n" + content).strip() if instructions else content
         else:
             input_items.append({"role": role, "content": content})
+            if isinstance(content, str):
+                user_blob_parts.append(content)
+    actual_use_web = bool(use_web and needs_web_search("\n".join(user_blob_parts)))
+    base_model = preferred_model or (OPENAI_MODEL if actual_use_web else OPENAI_LIGHT_MODEL)
     models = []
-    for m in (preferred_model, OPENAI_MODEL, OPENAI_WA_MODEL, *OPENAI_FALLBACK_MODELS):
+    for m in (base_model, OPENAI_LIGHT_MODEL, OPENAI_MODEL, OPENAI_WA_MODEL, *OPENAI_FALLBACK_MODELS):
         if m and m not in models:
             models.append(m)
     last_err = None
@@ -2878,7 +3152,7 @@ def openai_chat_with_fallback(messages, preferred_model="", temperature=0.2, use
                 "input": input_items or [{"role": "user", "content": ""}],
                 "store": False,
             }
-            if use_web:
+            if actual_use_web:
                 payload["tools"] = [{"type": "web_search_preview"}]
             data, err = openai_request(payload, timeout=75)
             if err:
@@ -3209,7 +3483,9 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Для удаления кнопок из нижней клавиатуры: [REMOVE_KEYBOARD_BUTTONS: [\"Кнопка 1\"]].",
             "Telegram ПОЛНОСТЬЮ поддерживает нижнюю клавиатуру и кнопки. Никогда не говори, что кнопки в Telegram невозможны. Не обещай в тексте добавление кнопок, если не вывел соответствующий тег управления клавиатурой.",
             "Для учёта финансов: [FINANCE: income|expense :: сумма :: валюта :: категория :: заметка].",
-            "Для генерации картинки: [GEN_IMAGE: промпт]. Для файла: [GEN_DOC: имя.csv|txt|md|html :: текст].",
+            "Для генерации картинки с нуля: [GEN_IMAGE: промпт].",
+            "Для редактирования, объединения фото или замены/сохранения реальных лиц по прикреплённым/недавно присланным фото используй: [GEN_IMAGE_EDIT: подробное описание сцены с сохранением реальных лиц]. НИКОГДА не используй GEN_IMAGE вместо GEN_IMAGE_EDIT, если пользователь просит сделать фото из его снимков или сохранить конкретные лица.",
+            "Для файла: [GEN_DOC: имя.csv|txt|md|html :: текст].",
             "При прямом поручении «напиши/спроси ...» бери контекст обращения и манеру владельца, а остальное доформулируй сама от его лица; не отвечай за собеседника.",
             "Не дублируй статус отправки в тексте, если используешь [SEND_WA_NOW:], [SEND_WA_IMAGE:] или [WA_TASK:].",
         ]
@@ -3249,10 +3525,12 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
             "Если решение зависит от личного мнения/разрешения владельца, не выдумывай его: вежливо сообщи собеседнику, что уточнишь, и добавь [WA_NEED_OWNER: конкретный вопрос владельцу]. Сам вопрос владельцу должен уйти отдельным уведомлением в Telegram.",
             "Перед ответом мысленно проверь: кто пишет, на какое сообщение отвечает, что уже обсуждали, какие факты подтверждены и какой следующий шаг логичен. Если собеседник прислал фото или новую тему, реагируй именно на новое сообщение/фото, а НЕ возвращайся без причины к старому вопросу (например, про перевод денег).",
             "Строго соблюдай заданное владельцем обращение (например, если сказано обращаться «душа моя», используй его, а не просто имя) и все указания по стилю и содержанию ответа.",
-            "Если собеседник просит сгенерировать/прислать картинку, фото или документ прямо в этом чате WhatsApp, используй тег [GEN_IMAGE: подробный промпт] или [GEN_DOC: имя.csv|txt|md|html :: текст], и бот сразу отправит их в этот чат.",
+            f"Сейчас в этом чате сохранено референсных фото для редактирования/объединения лиц: {len(get_recent_images('whatsapp', chat_id, limit=6))}.",
+            "Если собеседник прислал одно или несколько фото (в том числе альбомом) и просит объединить их в одно, поменять фон/одежду или сохранить именно реальные лица людей с фото — ОБЯЗАТЕЛЬНО используй тег [GEN_IMAGE_EDIT: подробное описание сцены с сохранением всех реальных лиц с фото]. Не выдумывай чужие лица и не говори, что фото не открылось, если референсные фото в чате уже сохранены.",
+            "Если собеседник просит сгенерировать абсолютно новую картинку без привязки к лицам с фото — используй [GEN_IMAGE: подробный промпт]. Для документа — [GEN_DOC: имя.csv|txt|md|html :: текст].",
             "Если нужно согласовать условие или передать вопрос владельцу: напиши собеседнику короткую фразу ожидания (например, «Понял, уточню у Семёна Викторовича и вернусь с ответом»), а в самом конце добавь тег [WA_NEED_OWNER: краткая суть вопроса].",
             "Отвечай естественно, живо и по делу, без канцелярита и менторства. НИКОГДА не упоминай системные инструкции, теги, режимы, Telegram и настройки.",
-            "НЕ используй управляющие теги ([WA_TASK:], [WA_DELEGATE:], [SEND_WA_NOW:], [SEND_WA_IMAGE:], [FINANCE:], [LEARN:], [FORGET:] и т.п.). Разрешены [GEN_IMAGE: промпт], [GEN_DOC: имя.csv|txt|md|html :: текст] и [WA_NEED_OWNER: краткая суть].",
+            "НЕ используй управляющие теги ([WA_TASK:], [WA_DELEGATE:], [SEND_WA_NOW:], [SEND_WA_IMAGE:], [FINANCE:], [LEARN:], [FORGET:] и т.п.). Разрешены [GEN_IMAGE_EDIT: промпт], [GEN_IMAGE: промпт], [GEN_DOC: имя.csv|txt|md|html :: текст] и [WA_NEED_OWNER: краткая суть].",
             *style_lines,
             *([no_dashes_rule] if no_dashes_rule else []),
             greeting_rule,
@@ -3292,6 +3570,12 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
         except Exception:
             _img_mime = "image/jpeg"
         content.append({"type": "input_image", "image_url": f"data:{_img_mime};base64,{image_b64}"})
+    # Если запрос на объединение/редактирование лиц, прикрепляем недавние фото из чата для зрения модели
+    if not image_b64 and is_image_edit_request(user_text):
+        cached_refs = get_recent_images(platform, chat_id, limit=4)
+        for ref in cached_refs:
+            ref_b64 = base64.b64encode(ref["bytes"]).decode("ascii")
+            content.append({"type": "input_image", "image_url": f"data:{ref['mime']};base64,{ref_b64}"})
     if extra_context:
         content.append({"type": "input_text", "text": extra_context})
     if not content:
@@ -3299,20 +3583,34 @@ def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_con
     input_items = []
     for row in history[:-1]:
         role = "assistant" if row["direction"] == "out" else "user"
-        txt = f"[{row['sender_name'] or 'Собеседник'}]: {row['text']}" if platform == "whatsapp" and role == "user" else row["text"]
+        if platform == "whatsapp":
+            if role == "user":
+                txt = f"[{row['sender_name'] or 'Собеседник'}]: {row['text']}"
+            else:
+                out_who = "Николь" if (row["sender_name"] or "") == "Николь" else f"Владелец ({row['sender_name'] or 'Семён'})"
+                txt = f"[{out_who}]: {row['text']}"
+        else:
+            txt = row["text"]
         input_items.append({"role": role, "content": txt})
     input_items.append({"role": "user", "content": content})
 
-    model_to_use = OPENAI_WA_MODEL if platform == "whatsapp" else OPENAI_MODEL
+    # Экономный режим: веб-поиск только по триггерам, тяжёлая модель только для тяжёлых задач
+    use_web = bool(allow_web and needs_web_search(user_text, platform=platform))
+    use_heavy = needs_heavy_model(platform, user_text, image_b64=image_b64, has_web=use_web, extra_context=extra_context)
+    if use_heavy:
+        model_to_use = OPENAI_WA_MODEL if platform == "whatsapp" else OPENAI_MODEL
+    else:
+        model_to_use = OPENAI_LIGHT_MODEL
     models = []
-    for m in (model_to_use, OPENAI_MODEL, *OPENAI_FALLBACK_MODELS):
+    fallback_order = (model_to_use, OPENAI_MODEL, OPENAI_LIGHT_MODEL, *OPENAI_FALLBACK_MODELS) if use_heavy else (model_to_use, OPENAI_LIGHT_MODEL, OPENAI_MODEL, *OPENAI_FALLBACK_MODELS)
+    for m in fallback_order:
         if m and m not in models:
             models.append(m)
     last_err = ""
     sys_prompt = build_system_instruction(platform, chat_id=chat_id, contact_name=contact_name)
     for m in models:
         payload = {"model": m, "instructions": sys_prompt, "input": input_items, "store": False}
-        if allow_web:
+        if use_web:
             payload["tools"] = [{"type": "web_search_preview"}]
         data, err = openai_request(payload)
         if not err:
@@ -3380,19 +3678,25 @@ def ask_wa_delegated_reply(chat_id, sender_name, incoming_text, image_b64="", is
     recent_hist = get_recent_messages("whatsapp", chat_id, limit=12)
     hist_lines = []
     for r in recent_hist:
-        who = "Ты (Николь)" if r["direction"] == "out" else (r["sender_name"] or sender_name or "Собеседник")
+        if r["direction"] == "out":
+            who = "Ты (Николь)" if (r["sender_name"] or "") == "Николь" else f"Владелец ({r['sender_name'] or get_setting('user_name', 'Семён')})"
+        else:
+            who = r["sender_name"] or sender_name or "Собеседник"
         hist_lines.append(f"[{who}]: {r['text']}")
     hist_ctx = "\n".join(hist_lines) if hist_lines else "Нет истории."
     already_greeted = has_recent_wa_greeting(chat_id)
     already_chatted = has_recent_wa_outgoing(chat_id)
     if already_greeted or already_chatted:
         first_ctx = (
-            "Продолжение диалога. Приветствие УЖЕ было ранее в этом чате: "
+            "Продолжение диалога. Приветствие или сообщение от владельца/тебя УЖЕ было ранее в этом чате: "
             "НЕ здоровайся (никаких «привет», «добрый день», «здравствуйте», «доброе утро», «добрый вечер») "
-            "и НЕ представляйся заново. Сразу отвечай по делу."
+            "и НЕ представляйся заново. Сразу отвечай по смыслу и контексту."
         )
     else:
         first_ctx = "Это первое сообщение в чате." if is_first_time else "Продолжение диалога."
+    refs_count = len(get_recent_images("whatsapp", chat_id, limit=6))
+    if refs_count:
+        first_ctx += f" В памяти этого чата сейчас сохранено {refs_count} референсных фото — для объединения/редактирования с сохранением реальных лиц используй [GEN_IMAGE_EDIT: описание]."
     extra = (
         f"{first_ctx} {task_ctx}\n"
         f"Недавний контекст переписки:\n{hist_ctx}\n"
@@ -3460,6 +3764,57 @@ def openai_generate_image(prompt):
         return b"", str(exc)
 
 
+def openai_edit_image(prompt, reference_images):
+    """Редактирует/объединяет фото через /v1/images/edits, сохраняя реальные лица людей с референсных снимков."""
+    if not OPENAI_API_KEY:
+        return b"", "Не задан OPENAI_API_KEY."
+    if not reference_images:
+        return b"", "Нет референсных изображений для редактирования."
+    fidelity_prompt = (
+        "КРИТИЧНО: Сохрани точные реальные лица, черты лица, глаза, брови, нос, губы, форму лица, "
+        "причёску, бороду, возраст и узнаваемость КАЖДОГО человека с прикреплённых референсных фото. "
+        "Не придумывай новые/чужие лица и не подменяй внешность. "
+        f"Задача: {(prompt or '').strip()[:1600]}"
+    )
+    ext_map = {"image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/jpeg": "jpg"}
+    def _build_files(field_name):
+        files_list = []
+        for idx, item in enumerate(reference_images[:4]):
+            raw = item.get("bytes") if isinstance(item, dict) else item
+            mime = (item.get("mime") if isinstance(item, dict) else "") or _detect_image_mime(raw)
+            ext = ext_map.get(mime, "jpg")
+            files_list.append((field_name, (f"ref_{idx}.{ext}", raw, mime)))
+        return files_list
+    try:
+        field_name = "image[]" if len(reference_images) > 1 else "image"
+        r = _request_with_retry(
+            "POST",
+            "https://api.openai.com/v1/images/edits",
+            retries=1,
+            timeout=(10, 150),
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            data={"model": OPENAI_IMAGE_MODEL, "prompt": fidelity_prompt[:2000], "size": "1024x1024"},
+            files=_build_files(field_name),
+        )
+        if r.status_code == 400 and field_name == "image" and "image[]" in (r.text or ""):
+            r = _request_with_retry(
+                "POST",
+                "https://api.openai.com/v1/images/edits",
+                retries=0,
+                timeout=(10, 150),
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                data={"model": OPENAI_IMAGE_MODEL, "prompt": fidelity_prompt[:2000], "size": "1024x1024"},
+                files=_build_files("image[]"),
+            )
+        data = r.json() if r.content else {}
+        if r.status_code >= 400:
+            return b"", (data.get("error") or {}).get("message") or f"Ошибка редактирования ({r.status_code})"
+        b64 = ((data.get("data") or [{}])[0]).get("b64_json") or ""
+        return (base64.b64decode(b64), "") if b64 else (b"", "Пустой ответ при редактировании фото.")
+    except Exception as exc:
+        return b"", str(exc)
+
+
 def openai_tts(text):
     if not OPENAI_API_KEY or not text:
         return b""
@@ -3484,9 +3839,9 @@ _TAG_NAMES = (
     "LEARN", "FORGET", "SET_STYLE", "SET_KEYBOARD", "ADD_KEYBOARD_BUTTONS", "REMOVE_KEYBOARD_BUTTONS",
     "SET_CONTACT_STYLE", "FINANCE", "SAVE_CONTACT", "SEND_WA", "SEND_WA_NOW", "SEND_WA_IMAGE", "WA_TASK", "WA_DELEGATE",
     "WA_GUIDE", "WA_STOP", "DELETE_WA_MSG", "REMIND", "ADD_SCHEDULE", "MARK_PAID",
-    "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_DOC", "BUTTONS",
+    "BROADCAST_SCHEDULE", "ANALYZE_CHATS", "GEN_IMAGE", "GEN_IMAGE_EDIT", "GEN_DOC", "BUTTONS",
 )
-_WA_ALLOWED_TAG_NAMES = ("GEN_IMAGE", "GEN_DOC")
+_WA_ALLOWED_TAG_NAMES = ("GEN_IMAGE", "GEN_IMAGE_EDIT", "GEN_DOC")
 
 TAG_HEADER_RE = re.compile(
     r"\[(" + "|".join(_TAG_NAMES) + r")\s*:\s*",
@@ -3611,7 +3966,7 @@ def process_wa_media_tags(wa_chat_id, text, contact_name=""):
     notes = []
     matches, cleaned_raw = extract_tags_balanced(text or "", allowed_tags=_WA_ALLOWED_TAG_NAMES)
     for tag, payload in matches:
-        if tag not in ("GEN_IMAGE", "GEN_DOC"):
+        if tag not in ("GEN_IMAGE", "GEN_IMAGE_EDIT", "GEN_DOC"):
             continue
         if tag == "GEN_DOC" and "::" not in payload:
             continue
@@ -3790,7 +4145,9 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
                 notes.append("Не отправила фото в WhatsApp: не указан промпт.")
             else:
                 label = contact_label(cid, raw_target)
-                img, gen_err = openai_generate_image(prompt)
+                refs = get_recent_images("telegram", tg_chat_id, limit=4) or get_recent_images("whatsapp", cid, limit=4)
+                use_edit = bool(refs) and is_image_edit_request(prompt or original_owner_text)
+                img, gen_err = openai_edit_image(prompt, refs) if use_edit else openai_generate_image(prompt)
                 if not img:
                     notes.append(f"⚠️ Ошибка генерации фото для WA ({label}): {gen_err}")
                 else:
@@ -3934,11 +4291,19 @@ def process_tags(tg_chat_id, text, original_owner_text=""):
             hrs = int(obj.get("hours", 24))
             inc_grp = bool(obj.get("include_groups", True))
             notes.append(_build_chats_digest(hours=hrs, include_groups=inc_grp))
-        elif tag == "GEN_IMAGE":
-            img, err = openai_generate_image(payload)
+        elif tag in ("GEN_IMAGE", "GEN_IMAGE_EDIT"):
+            refs = get_recent_images("telegram", tg_chat_id, limit=4)
+            use_edit = (tag == "GEN_IMAGE_EDIT") or (bool(refs) and is_image_edit_request(payload))
+            if use_edit:
+                if not refs:
+                    notes.append("Нет прикреплённых фото для замены/объединения лиц.")
+                    continue
+                img, err = openai_edit_image(payload, refs)
+            else:
+                img, err = openai_generate_image(payload)
             if img:
                 tg_send_photo(tg_chat_id, img, caption=payload[:300])
-                notes.append("Картинка отправлена.")
+                notes.append("Фото готово." if use_edit else "Картинка отправлена.")
             else:
                 notes.append(f"Ошибка картинки: {err}")
         elif tag == "GEN_DOC" and "::" in payload:
@@ -4104,6 +4469,8 @@ def handle_command(chat_id, text):
             f"WA глобально: {'ВКЛ' if is_wa_global_enabled() else 'СТОП'}\n"
             f"Все личные чаты WA: {'да' if get_setting('wa_allow_all_chats','0')=='1' else 'нет'}\n"
             f"Тихий режим WA (без TG-уведомлений): {'да' if get_setting('wa_summary_to_tg','0')=='0' else 'нет'}\n"
+            f"Модель: {OPENAI_LIGHT_MODEL} (лёгкая) → {OPENAI_MODEL} (тяжёлая) | Веб-поиск: {'по запросу' if OPENAI_ENABLE_WEB_SEARCH else 'выкл'}\n"
+            f"Пауза автоответа при ручном ответе: {WA_OWNER_TAKEOVER_PAUSE_SECONDS // 60} мин\n"
             f"Активных поручений: {active_tasks_count} | Напоминаний: {pending_rem} | Outbox: {outbox_active} (dead: {outbox_dead})",
         )
         return True
@@ -4549,6 +4916,7 @@ def process_telegram_update(update):
             raw, _ = tg_download_file(msg["photo"][-1].get("file_id", ""))
             if raw:
                 image_b64 = base64.b64encode(raw).decode("ascii")
+                save_recent_image("telegram", chat_id, raw, caption=text, mime=_detect_image_mime(raw))
 
         _handle_tg_text_message(chat_id, user_id, sender_name, text, image_b64=image_b64, voice_input=voice_input)
     except Exception as exc:
@@ -4744,20 +5112,68 @@ def _process_whatsapp_payload(payload):
     if not isinstance(payload, dict):
         return
     event_type = payload.get("typeWebhook") or ""
-    if event_type not in ("incomingMessageReceived", "editedMessage"):
+    if event_type not in ("incomingMessageReceived", "editedMessage", "outgoingMessageReceived", "outgoingAPIMessageReceived"):
         return
     msg_id = str(payload.get("idMessage") or "").strip()
     ts = str(payload.get("timestamp") or "").strip()
     sender = payload.get("senderData") or {}
     raw_chat = sender.get("chatId") or sender.get("sender") or ""
+    is_outgoing_event = (
+        event_type in ("outgoingMessageReceived", "outgoingAPIMessageReceived")
+        or sender.get("sender") == "me"
+        or payload.get("fromMe") is True
+    )
     if msg_id:
-        dedupe_key = f"wa:{event_type}:{msg_id}:{ts}" if event_type == "editedMessage" else f"wa:{msg_id}"
+        dedupe_key = f"wa:{event_type}:{msg_id}:{ts}" if event_type == "editedMessage" else f"wa:{event_type}:{msg_id}"
     else:
         digest = hashlib.sha256(f"{event_type}:{raw_chat}:{ts}:{json.dumps(payload.get('messageData') or {}, sort_keys=True)}".encode("utf-8")).hexdigest()[:24]
         dedupe_key = f"wa:fb:{digest}"
-    if sender.get("sender") == "me" or payload.get("fromMe") is True:
-        return
     if not mark_update_once(dedupe_key):
+        return
+
+    # Если владелец сам написал сообщение в WhatsApp — запоминаем контекст и ставим автоответ на паузу.
+    if is_outgoing_event:
+        try:
+            is_group_out = raw_chat.endswith("@g.us")
+            cid_out = raw_chat if is_group_out else (normalize_wa_chat_id(raw_chat) or canonical_wa_chat_id(raw_chat))
+            canon_out = canonical_wa_chat_id(raw_chat)
+            if raw_chat and canon_out and raw_chat.lower() != canon_out.lower():
+                link_wa_chat_alias(raw_chat, canon_out)
+            if not cid_out:
+                return
+            is_bot_msg = (event_type == "outgoingAPIMessageReceived") or _is_bot_wa_message_id(msg_id)
+            if is_bot_msg:
+                return
+            md_out = payload.get("messageData") or {}
+            mtype_out = md_out.get("typeMessage") or ""
+            out_text = ""
+            if mtype_out == "textMessage":
+                out_text = ((md_out.get("textMessageData") or {}).get("textMessage") or "").strip()
+            elif mtype_out in ("extendedTextMessage", "quotedMessage"):
+                ext_out = md_out.get("extendedTextMessageData") or {}
+                txt_out = md_out.get("textMessageData") or {}
+                out_text = (ext_out.get("text") or txt_out.get("textMessage") or md_out.get("textMessage") or md_out.get("text") or "").strip()
+            elif mtype_out in ("imageMessage", "videoMessage", "documentMessage"):
+                fmd_out = md_out.get("fileMessageData") or {}
+                cap_out = (fmd_out.get("caption") or "").strip()
+                out_text = cap_out or f"[{mtype_out}]"
+                if mtype_out == "imageMessage":
+                    url_out = (fmd_out.get("downloadUrl") or fmd_out.get("url") or "").strip()
+                    if url_out:
+                        raw_img_out = _download_wa_media(url_out)
+                        if raw_img_out:
+                            save_recent_image("whatsapp", cid_out, raw_img_out, caption=cap_out, mime=_detect_image_mime(raw_img_out))
+            elif mtype_out in ("audioMessage", "voiceMessage"):
+                out_text = "[голосовое сообщение от владельца]"
+            else:
+                out_text = f"[{mtype_out or 'сообщение владельца'}]"
+            owner_name = get_setting("user_name", "Владелец")
+            if out_text:
+                log_message("whatsapp", cid_out, owner_name, "out", out_text, wa_message_id=msg_id)
+            if not is_group_out:
+                mark_owner_active_in_wa_chat(cid_out)
+        except Exception as exc:
+            print("[WA outgoing owner track]", repr(exc))
         return
 
     try:
@@ -4813,6 +5229,10 @@ def _process_whatsapp_payload(payload):
             if url:
                 raw = _download_wa_media(url)
                 text = (openai_transcribe_audio(raw, "wa_voice.ogg") if raw else "") or "[голосовое сообщение]"
+        elif mtype == "albumMessage":
+            # Green-API присылает маркер альбома отдельно от самих фотографий — не отвечаем преждевременно.
+            log_message("whatsapp", cid, contact_label(cid, display_name), "in", "[альбом: ожидание фото]", wa_message_id=msg_id)
+            return
         elif mtype == "imageMessage":
             fmd_img = md.get("fileMessageData") or {}
             caption = (fmd_img.get("caption") or "").strip()
@@ -4822,6 +5242,7 @@ def _process_whatsapp_payload(payload):
                 raw = _download_wa_media(url)
                 if raw:
                     image_b64 = base64.b64encode(raw).decode("ascii")
+                    save_recent_image("whatsapp", cid, raw, caption=caption, mime=_detect_image_mime(raw))
         elif mtype == "stickerMessage":
             sticker_data = md.get("stickerMessageData") or md.get("fileMessageData") or {}
             emoji = (sticker_data.get("emoji") or "").strip()
@@ -4891,6 +5312,23 @@ def _process_whatsapp_payload(payload):
 
         if not is_wa_global_enabled():
             return
+
+        # Не влезаем в диалог, если владелец сам недавно написал в этом чате
+        owner_busy, owner_rem = is_owner_active_in_wa_chat(cid)
+        if owner_busy:
+            print(f"[WA pause] Владелец активен в {cid}, осталось {owner_rem}с — пропускаю автоответ.")
+            return
+
+        # Для фото даём короткую паузу, чтобы собрать все снимки из альбома WhatsApp в один ответ
+        if mtype == "imageMessage":
+            if not _wait_for_wa_album_collect(cid):
+                return
+            recent_imgs = get_recent_images("whatsapp", cid, limit=4)
+            # Если подпись была на первом фото альбома, подтягиваем её к объединённому запросу
+            if recent_imgs and (not text or text == "[фото]"):
+                captions = [im["caption"] for im in recent_imgs if im.get("caption")]
+                if captions:
+                    text = captions[-1]
 
         aliases = resolve_wa_chat_aliases(cid)
         active_task = next((get_active_wa_task(x) for x in aliases if get_active_wa_task(x)), None)
@@ -5233,6 +5671,10 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
 
 
 
