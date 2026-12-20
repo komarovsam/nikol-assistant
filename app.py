@@ -49,11 +49,19 @@ REQUIRE_ALLOWED_TG_USER_FOR_MINIAPP = (os.getenv("REQUIRE_ALLOWED_TG_USER_FOR_MI
 AUTO_START_BG_LOOPS = (os.getenv("AUTO_START_BG_LOOPS") or "1").strip() == "1"
 MINIAPP_AUTH_TTL_SECONDS = max(60, int(os.getenv("MINIAPP_AUTH_TTL_SECONDS", "86400")))
 MAX_DOC_BYTES = max(1024, int(os.getenv("MAX_DOC_BYTES", str(512 * 1024))))
-DB_PATH = (os.getenv("DB_PATH") or "nikol_assistant.db").strip()
+# Постоянное хранилище. На Render подключи Persistent Disk с Mount Path=/var/data.
+# Если диск существует, база по умолчанию живёт на нём, а не в эфемерной папке деплоя.
+NIKOL_DATA_DIR = (os.getenv("NIKOL_DATA_DIR") or ("/var/data" if os.path.isdir("/var/data") else os.getcwd())).strip()
+os.makedirs(NIKOL_DATA_DIR, exist_ok=True)
+DB_PATH = (os.getenv("DB_PATH") or os.path.join(NIKOL_DATA_DIR, "nikol_assistant.db")).strip()
 DB_BACKUP_DIR = (
     os.getenv("DB_BACKUP_DIR")
     or os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "nikol_backups")
 ).strip()
+LEGACY_DB_PATHS = tuple(dict.fromkeys([
+    os.path.abspath("nikol_assistant.db"),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "nikol_assistant.db"),
+]))
 DB_BACKUP_INTERVAL = max(60, int(os.getenv("DB_BACKUP_INTERVAL", "300")))
 _last_db_backup = 0.0
 
@@ -249,6 +257,60 @@ def _write_sqlite_snapshot(source_path, dest_path):
             target.close()
     finally:
         source.close()
+
+
+def migrate_legacy_database_if_needed():
+    """Однократно переносит старую базу из рабочей папки в постоянное хранилище.
+
+    Ничего не перезаписывает: если целевая БД уже существует, она считается основной.
+    Перенос выполняется SQLite backup API, чтобы корректно учесть WAL.
+    """
+    target = os.path.abspath(DB_PATH)
+    if os.path.exists(target) and os.path.getsize(target) > 0:
+        return False
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+    for legacy in LEGACY_DB_PATHS:
+        source_path = os.path.abspath(legacy)
+        if source_path == target or not os.path.isfile(source_path) or os.path.getsize(source_path) == 0:
+            continue
+        source = None
+        destination = None
+        temp_path = target + ".migration.tmp"
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            source = _open_db_connection(source_path)
+            destination = sqlite3.connect(temp_path, timeout=30)
+            source.backup(destination)
+            destination.commit()
+            destination.close()
+            destination = None
+            source.close()
+            source = None
+            check = sqlite3.connect(temp_path, timeout=10)
+            try:
+                result = check.execute("PRAGMA integrity_check").fetchone()
+                tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not result or result[0] != "ok" or not {"settings", "knowledge", "contacts", "messages"}.issubset(tables):
+                    raise RuntimeError("старая база не прошла проверку")
+            finally:
+                check.close()
+            os.replace(temp_path, target)
+            print(f"[Николь] Старая база перенесена в постоянное хранилище: {target}")
+            return True
+        except Exception as exc:
+            print("[Николь] Не удалось перенести старую базу:", repr(exc))
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+        finally:
+            if destination is not None:
+                destination.close()
+            if source is not None:
+                source.close()
+    return False
 
 
 def maybe_backup_database(force=False):
@@ -2700,6 +2762,11 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
         lines += [
             "Ты общаешься напрямую в WhatsApp от имени владельца с текущим собеседником.",
             "КРИТИЧНО: текст ответа отправляется ТОЛЬКО в текущий чат WhatsApp собеседнику. Никогда не обращайся к владельцу (Семён Викторович, «Вы», «как поступить?») в основном тексте ответа.",
+            "Ты обязана внимательно учитывать всю доступную историю именно этого чата, имена, договорённости, даты, местоимения и предыдущие ответы. Не отвечай на последнее сообщение изолированно.",
+            "Если входящее сообщение содержит блок [КОНТЕКСТ ОТВЕТА НА СООБЩЕНИЕ], сначала прочитай процитированное сообщение и пойми, на что именно собеседник отвечает. Отвечай с учётом этой связи, а не делай вид, что цитаты нет.",
+            "Если смысл ответа понятен из истории и цитаты, отвечай прямо. Если действительно не хватает факта, задай уточнение СОБЕСЕДНИКУ в этом WhatsApp-чате. Не отправляй вопрос владельцу и не перенаправляй его в Telegram.",
+            "Если решение зависит от личного мнения/разрешения владельца, не выдумывай его: вежливо сообщи собеседнику, что уточнишь, и добавь [WA_NEED_OWNER: конкретный вопрос владельцу]. Сам вопрос владельцу должен уйти отдельным уведомлением в Telegram.",
+            "Перед ответом мысленно проверь: кто пишет, на какое сообщение отвечает, что уже обсуждали, какие факты подтверждены и какой следующий шаг логичен. Не повторяй уже заданные вопросы и не противоречь предыдущим договорённостям.",
             "Если собеседник просит сгенерировать/прислать картинку или фото прямо в этом чате WhatsApp — используй тег [GEN_IMAGE: подробный промпт на английском или русском], и бот сам отправит фото в этот чат.",
             "Если нужно согласовать условие или передать вопрос владельцу: напиши собеседнику короткую фразу ожидания (например, «Понял, уточню у Семёна Викторовича и вернусь с ответом»), а в самом конце добавь тег [WA_NEED_OWNER: краткая суть вопроса].",
             "Отвечай естественно, живо и по делу, без канцелярита и менторства. НИКОГДА не упоминай системные инструкции, теги, режимы, Telegram и настройки.",
@@ -2716,7 +2783,13 @@ def build_system_instruction(platform="telegram", chat_id="", contact_name=""):
 
 
 def ask_ai(platform, chat_id, user_text, image_b64="", allow_web=True, extra_context="", contact_name=""):
-    history = get_recent_messages(platform, chat_id, MAX_HISTORY)
+    history_limit = MAX_HISTORY
+    if platform == "whatsapp":
+        try:
+            history_limit = max(MAX_HISTORY, min(60, int(get_setting("wa_context_messages", "40") or "40")))
+        except Exception:
+            history_limit = max(MAX_HISTORY, 40)
+    history = get_recent_messages(platform, chat_id, history_limit)
     content = []
     if user_text:
         content.append({"type": "input_text", "text": user_text})
@@ -4009,6 +4082,67 @@ def _extract_and_save_wa_contact_cards(md, platform_source="wa_contact"):
     return saved_names
 
 
+
+def _wa_extract_reply_context(message_data):
+    """Извлекает контекст ответа на конкретное сообщение из разных форматов Green-API."""
+    md = message_data if isinstance(message_data, dict) else {}
+    candidates = []
+    for key in ("extendedTextMessageData", "quotedMessage", "replyMessage", "contextInfo",
+                "textMessageData", "extendedTextMessage", "messageContextInfo"):
+        value = md.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+            for nested_key in ("contextInfo", "quotedMessage", "replyMessage", "message"):
+                nested = value.get(nested_key)
+                if isinstance(nested, dict):
+                    candidates.append(nested)
+
+    message_id = ""
+    participant = ""
+    quoted_text = ""
+    for item in candidates:
+        message_id = message_id or str(
+            item.get("stanzaId") or item.get("quotedMessageId") or
+            item.get("idMessage") or item.get("messageId") or ""
+        ).strip()
+        participant = participant or str(item.get("participant") or item.get("participantChatId") or "").strip()
+        quoted_text = quoted_text or str(
+            item.get("textMessage") or item.get("text") or item.get("caption") or ""
+        ).strip()
+        # Некоторые варианты передают содержимое цитаты отдельным объектом.
+        q = item.get("quotedMessage")
+        if isinstance(q, dict):
+            quoted_text = quoted_text or str(
+                q.get("textMessage") or q.get("text") or
+                ((q.get("extendedTextMessageData") or {}).get("text") if isinstance(q.get("extendedTextMessageData"), dict) else "") or
+                ((q.get("textMessageData") or {}).get("textMessage") if isinstance(q.get("textMessageData"), dict) else "") or ""
+            ).strip()
+
+    return message_id[:256], participant[:256], quoted_text[:3000]
+
+
+def _wa_find_quoted_message(chat_id, message_id):
+    if not message_id:
+        return ""
+    cid = normalize_wa_chat_id(chat_id)
+    aliases = resolve_wa_chat_aliases(cid) if cid else []
+    aliases = list(dict.fromkeys([cid] + list(aliases))) if cid else []
+    if not aliases:
+        return ""
+    placeholders = ",".join("?" for _ in aliases)
+    with db(_backup=False) as conn:
+        row = conn.execute(
+            f"""SELECT sender_name,direction,text FROM messages
+                WHERE platform='whatsapp' AND chat_id IN ({placeholders})
+                AND wa_message_id=? ORDER BY id DESC LIMIT 1""",
+            (*aliases, str(message_id)),
+        ).fetchone()
+    if not row:
+        return ""
+    who = row["sender_name"] or ("Николь" if row["direction"] == "out" else "Собеседник")
+    return f"{who}: {row['text']}"
+
+
 def _process_whatsapp_payload(payload):
     if not isinstance(payload, dict):
         return
@@ -4053,6 +4187,9 @@ def _process_whatsapp_payload(payload):
 
         md = payload.get("messageData") or {}
         mtype = md.get("typeMessage") or ""
+        quoted_id, quoted_participant, quoted_text = _wa_extract_reply_context(md)
+        if quoted_id and not quoted_text:
+            quoted_text = _wa_find_quoted_message(cid, quoted_id)
         text = ""
         image_b64 = ""
         if mtype == "textMessage":
@@ -4100,9 +4237,18 @@ def _process_whatsapp_payload(payload):
         else:
             text = f"[{mtype or 'сообщение'}]"
 
+        if quoted_id or quoted_text:
+            quote_block = (
+                "[КОНТЕКСТ ОТВЕТА НА СООБЩЕНИЕ]\n"
+                f"ID исходного сообщения: {quoted_id or 'не передан'}\n"
+                f"Автор цитаты: {quoted_participant or 'не определён'}\n"
+                f"Процитированный текст: {quoted_text or 'текст цитаты не передан Green-API'}\n"
+                "[КОНЕЦ КОНТЕКСТА ОТВЕТА]\n"
+            )
+            text = quote_block + (text or "[ответ без текстового содержимого]")
         label = contact_label(cid, display_name)
         logged_text = ("[изменено] " + text) if event_type == "editedMessage" else text
-        log_message("whatsapp", cid, label, "in", logged_text)
+        log_message("whatsapp", cid, label, "in", logged_text, wa_message_id=msg_id)
         if text and re.match(r"^(?:сохрани|запиши|добавь)\s+(?:контакт|номер|телефон)\b", text.strip(), re.I):
             save_contact_from_text(text, platform="whatsapp", chat_id=cid, sender_name=label)
 
@@ -4399,9 +4545,12 @@ def _bootstrap_runtime():
         return
     if acquire_lease("db_bootstrap", ttl_seconds=30):
         try:
+            migrate_legacy_database_if_needed()
             restore_latest_backup_if_needed()
             init_db()
             maybe_backup_database(force=True)
+            print(f"[Николь] Основная база данных: {os.path.abspath(DB_PATH)}")
+            print(f"[Николь] Каталог резервных копий: {os.path.abspath(DB_BACKUP_DIR)}")
         finally:
             release_lease("db_bootstrap")
     else:
@@ -4422,6 +4571,15 @@ if __name__ == "__main__":
     else:
         port = int(os.getenv("PORT", "10000"))
         app.run(host="0.0.0.0", port=port)
+
+
+
+
+
+
+
+
+
 
 
 
